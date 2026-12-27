@@ -31,7 +31,7 @@ done
 for artwork in "$source_dir"/app/rim_art_*.py; do
     install -m 644 -- "$artwork" "$runtime_dir/"
 done
-PYTHONPATH="$source_dir/app" python3 -B - "$runtime_dir/release.json" "${HIDRELAY_RELEASE_VERSION:-${SIMAGIC_RELEASE_VERSION:-0.3.1}}" "${HIDRELAY_GITHUB_REPO:-${SIMAGIC_GITHUB_REPO:-}}" <<'PY'
+PYTHONPATH="$source_dir/app" python3 -B - "$runtime_dir/release.json" "${HIDRELAY_RELEASE_VERSION:-${SIMAGIC_RELEASE_VERSION:-0.3.2}}" "${HIDRELAY_GITHUB_REPO:-${SIMAGIC_GITHUB_REPO:-}}" <<'PY'
 from dataclasses import asdict
 import json
 from pathlib import Path

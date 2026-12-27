@@ -1,6 +1,6 @@
 # HIDRelay community guide
 
-This guide covers [HIDRelay 0.3.1](https://github.com/katachinosekai/hidrelay/releases/tag/v0.3.1)
+This guide covers [HIDRelay 0.3.2](https://github.com/katachinosekai/hidrelay/releases/tag/v0.3.2)
 for Linux x86-64. The bridge works with SIMAGIC wheelbases in normal USB
 mode.
 
