@@ -152,7 +152,7 @@ class TelemetrySocketTest(unittest.TestCase):
             # ABS and TC enabled, plus pit and engine limiter signals.
             inactive_flags = bytes((1, 0, 0, 1, 1, 1))
             self.server.sendto(ac_frame(5000, inactive_flags), client)
-            self.assertEqual(next(stream), (5000, None, frozenset()))
+            self.assertEqual(next(stream), (5000, None, frozenset(), None))
             self.assertEqual(self.expect_ac_operation(1), client)
 
             for flags, labels in (
@@ -164,7 +164,7 @@ class TelemetrySocketTest(unittest.TestCase):
             ):
                 with self.subTest(flags=flags):
                     self.server.sendto(ac_frame(5000, flags), client)
-                    self.assertEqual(next(stream), (5000, None, frozenset(labels)))
+                    self.assertEqual(next(stream), (5000, None, frozenset(labels), None))
 
             self.server.sendto(ac_frame(5000)[:-1], client)
             self.assertIsNone(next(stream))
@@ -178,18 +178,20 @@ def f1_header(fmt, packet_id, player=3):
     return struct.pack("<HBBBBBQfIIBB", fmt, fmt - 2000, 1, 0, 1, packet_id, 1, 0.0, 1, 1, player, 255)
 
 
-def f1_telemetry(fmt=2024, rpm=11000, player=3):
+def f1_telemetry(fmt=2024, rpm=11000, player=3, drs=0):
     header = f1_header(fmt, 6, player)
     cars = bytearray(22 * 60)
-    struct.pack_into("<H", cars, min(player, 21) * 60 + 16, rpm)
+    struct.pack_into("<HB", cars, min(player, 21) * 60 + 16, rpm, drs)
     return header + bytes(cars) + bytes(3)
 
 
-def f1_status(fmt=2024, max_rpm=13000, player=3):
+def f1_status(fmt=2024, max_rpm=13000, player=3, pit_limiter=0, fia_flag=0):
     header = f1_header(fmt, 7, player)
     entry = 47 if fmt == 2022 else 55
     cars = bytearray(22 * entry)
     struct.pack_into("<H", cars, player * entry + 17, max_rpm)
+    cars[player * entry + 4] = pit_limiter
+    struct.pack_into("<b", cars, player * entry + 28, fia_flag)
     return header + bytes(cars)
 
 
@@ -224,9 +226,9 @@ class PassiveParserTest(unittest.TestCase):
         for fmt in (2022, 2023, 2024, 2025):
             with self.subTest(fmt=fmt):
                 parse = telemetry._F1Parser()
-                self.assertEqual(parse(f1_telemetry(fmt)), (11000, None, frozenset()))
+                self.assertEqual(parse(f1_telemetry(fmt)), (11000, None, frozenset(), None))
                 self.assertIsNone(parse(f1_status(fmt)))
-                self.assertEqual(parse(f1_telemetry(fmt, 12000)), (12000, 13000, frozenset()))
+                self.assertEqual(parse(f1_telemetry(fmt, 12000)), (12000, 13000, frozenset(), None))
                 self.assertIsNone(parse(f1_telemetry(fmt)[:-1]))
                 self.assertIsNone(parse(f1_telemetry(fmt) + b"\0"))
         parse = telemetry._F1Parser()
@@ -236,9 +238,28 @@ class PassiveParserTest(unittest.TestCase):
         self.assertIsNone(parse(f1_header(2024, 2) + bytes(1352 - 29)))
         self.assertIsNone(parse(f1_telemetry(rpm=65535)))
 
+    def test_f1_pit_limiter_drs_and_fia_flag(self):
+        for fmt in (2022, 2023, 2024, 2025):
+            with self.subTest(fmt=fmt):
+                parse = telemetry._F1Parser()
+                self.assertEqual(parse(f1_telemetry(fmt, drs=1)), (11000, None, frozenset({"DRS"}), None))
+                self.assertIsNone(parse(f1_status(fmt, pit_limiter=1, fia_flag=3)))
+                self.assertEqual(parse(f1_telemetry(fmt)), (11000, 13000, frozenset({"Pit Limiter"}), "yellow"))
+                self.assertEqual(parse(f1_telemetry(fmt, drs=1))[2], frozenset({"Pit Limiter", "DRS"}))
+                for flag, name in ((1, "green"), (2, "blue"), (3, "yellow"), (4, None), (-1, None), (0, None)):
+                    parse(f1_status(fmt, fia_flag=flag))
+                    self.assertEqual(parse(f1_telemetry(fmt))[2:], (frozenset(), name))
+                # Only exact "on" values count; another car's data is ignored.
+                parse(f1_status(fmt, pit_limiter=2))
+                self.assertEqual(parse(f1_telemetry(fmt, drs=2))[2], frozenset())
+                other = bytearray(f1_status(fmt, player=4, pit_limiter=1, fia_flag=1))
+                other[22 if fmt == 2022 else 27] = 3
+                parse(bytes(other))
+                self.assertEqual(parse(f1_telemetry(fmt))[2:], (frozenset(), None))
+
     def test_forza_sizes_and_race_state(self):
         for size in (232, 311, 324, 331):
-            self.assertEqual(telemetry._forza(forza_packet(size)), (7000, 9000, frozenset()))
+            self.assertEqual(telemetry._forza(forza_packet(size)), (7000, 9000, frozenset(), None))
         for packet in (forza_packet(race_on=0), forza_packet(300), forza_packet(rpm=-1.0),
                        forza_packet(rpm=float("nan")), forza_packet(max_rpm=0.0)[:231]):
             result = telemetry._forza(packet)
@@ -247,24 +268,28 @@ class PassiveParserTest(unittest.TestCase):
         self.assertIsNone(telemetry._forza(forza_packet(rpm=float("inf"))))
 
     def test_dirt_rally_2(self):
-        self.assertEqual(telemetry._dirt_rally_2(dirt_packet()), (6500, 8000, frozenset()))
-        self.assertEqual(telemetry._dirt_rally_2(dirt_packet(size=256)), (6500, 8000, frozenset()))
+        self.assertEqual(telemetry._dirt_rally_2(dirt_packet()), (6500, 8000, frozenset(), None))
+        self.assertEqual(telemetry._dirt_rally_2(dirt_packet(size=256)), (6500, 8000, frozenset(), None))
         for packet in (dirt_packet()[:-12], dirt_packet() + bytes(4), dirt_packet(rpm=float("nan")),
                        dirt_packet(rpm=-1.0), dirt_packet(rpm=5000.0)):
             self.assertIsNone(telemetry._dirt_rally_2(packet))
 
     def test_ea_wrc(self):
-        self.assertEqual(telemetry._ea_wrc(wrc_packet()), (6000, 8500, frozenset()))
-        self.assertEqual(telemetry._ea_wrc(wrc_packet(size=300)), (6000, 8500, frozenset()))
+        self.assertEqual(telemetry._ea_wrc(wrc_packet()), (6000, 8500, frozenset(), None))
+        self.assertEqual(telemetry._ea_wrc(wrc_packet(size=300)), (6000, 8500, frozenset(), None))
         for packet in (wrc_packet()[:184], wrc_packet(size=600), wrc_packet(rpm=float("nan")), wrc_packet(rpm=-5.0),
                        wrc_packet(rpm=20000.0)):
             self.assertIsNone(telemetry._ea_wrc(packet))
 
     def test_outgauge_lights_and_sizes(self):
-        self.assertEqual(telemetry._outgauge(outgauge_packet()), (5000, None, frozenset()))
+        self.assertEqual(telemetry._outgauge(outgauge_packet()), (5000, None, frozenset(), None))
         self.assertEqual(telemetry._outgauge(outgauge_packet(lights=16 | 1024 | 2, size=96)),
-                         (5000, None, frozenset({"ABS", "Traction Control"})))
+                         (5000, None, frozenset({"ABS", "Traction Control"}), None))
         self.assertEqual(telemetry._outgauge(outgauge_packet(lights=1024))[2], frozenset({"ABS"}))
+        self.assertEqual(telemetry._outgauge(outgauge_packet(lights=8)),
+                         (5000, None, frozenset({"Pit Limiter"}), None))
+        self.assertEqual(telemetry._outgauge(outgauge_packet(lights=0xFFFFFFFF))[2],
+                         frozenset({"ABS", "Traction Control", "Pit Limiter"}))
         for packet in (outgauge_packet(size=91), outgauge_packet(size=94), outgauge_packet(rpm=float("nan")),
                        outgauge_packet(rpm=99999.0)):
             self.assertIsNone(telemetry._outgauge(packet))
@@ -274,16 +299,29 @@ class CustomTelemetryTest(unittest.TestCase):
     def test_valid_packets(self):
         parse = telemetry._custom
         self.assertEqual(parse(custom_packet(rpm=6500, redline=8000, lights=["ABS"])),
-                         (6500, 8000, frozenset({"ABS"})))
-        self.assertEqual(parse(custom_packet(rpm=6499.6)), (6500, None, frozenset()))
-        self.assertEqual(parse(custom_packet(rpm=0, lights=[])), (0, None, frozenset()))
-        self.assertEqual(parse(custom_packet(rpm=30000, redline=30000.0)), (30000, 30000, frozenset()))
-        self.assertEqual(parse(" {\"rpm\": 5000, \"v\": 1} ".encode()), (5000, None, frozenset()))
+                         (6500, 8000, frozenset({"ABS"}), None))
+        self.assertEqual(parse(custom_packet(rpm=6499.6)), (6500, None, frozenset(), None))
+        self.assertEqual(parse(custom_packet(rpm=0, lights=[])), (0, None, frozenset(), None))
+        self.assertEqual(parse(custom_packet(rpm=30000, redline=30000.0)), (30000, 30000, frozenset(), None))
+        self.assertEqual(parse(" {\"rpm\": 5000, \"v\": 1} ".encode()), (5000, None, frozenset(), None))
 
     def test_unknown_keys_and_light_names_are_ignored(self):
         packet = custom_packet(rpm=4000, gear=3, extra={"a": [1]},
-                               lights=["Traction Control", "Pit Limiter", "abs", "ABS", "DRS"])
-        self.assertEqual(telemetry._custom(packet), (4000, None, frozenset({"ABS", "Traction Control"})))
+                               lights=["Traction Control", "abs", "ABS", "pit limiter", "Flag", "drs"])
+        self.assertEqual(telemetry._custom(packet), (4000, None, frozenset({"ABS", "Traction Control"}), None))
+
+    def test_pit_limiter_drs_and_flag(self):
+        parse = telemetry._custom
+        self.assertEqual(parse(custom_packet(rpm=4000, lights=["Pit Limiter", "DRS", "DRS"])),
+                         (4000, None, frozenset({"Pit Limiter", "DRS"}), None))
+        for flag in telemetry.FLAGS:
+            with self.subTest(flag=flag):
+                self.assertEqual(parse(custom_packet(rpm=4000, flag=flag)), (4000, None, frozenset(), flag))
+        self.assertEqual(parse(custom_packet(rpm=4000, flag=None)), (4000, None, frozenset(), None))
+        self.assertEqual(telemetry.FLAGS, gts_rpm.FLAGS)
+        for flag in ("Yellow", "red", "", "none", 3, 0, True, False, ["green"], {"green": 1}):
+            with self.subTest(flag=flag):
+                self.assertIsNone(parse(custom_packet(rpm=4000, flag=flag)))
 
     def test_light_names_match_the_gts_output(self):
         self.assertEqual(telemetry.CUSTOM_LIGHTS, frozenset(gts_rpm._BUTTON_BITS))
@@ -292,7 +330,7 @@ class CustomTelemetryTest(unittest.TestCase):
         base = custom_packet(rpm=4000, pad="")
         exact = custom_packet(rpm=4000, pad="x" * (512 - len(base)))
         self.assertEqual(len(exact), 512)
-        self.assertEqual(telemetry._custom(exact), (4000, None, frozenset()))
+        self.assertEqual(telemetry._custom(exact), (4000, None, frozenset(), None))
         self.assertIsNone(telemetry._custom(custom_packet(rpm=4000, pad="x" * (513 - len(base)))))
 
     def test_malformed_packets_are_dropped(self):
@@ -335,8 +373,11 @@ class CustomTelemetryTest(unittest.TestCase):
     def test_example_packets_parse(self):
         example = load_example()
         self.assertEqual(example.HOST, "127.0.0.1")
-        self.assertEqual(telemetry._custom(example.packet(7000.4, 8000, ["ABS"])), (7000, 8000, frozenset({"ABS"})))
-        self.assertEqual(telemetry._custom(example.packet(900)), (900, None, frozenset()))
+        self.assertEqual(telemetry._custom(example.packet(7000.4, 8000, ["ABS"])), (7000, 8000, frozenset({"ABS"}), None))
+        self.assertEqual(telemetry._custom(example.packet(900)), (900, None, frozenset(), None))
+        self.assertEqual(telemetry._custom(example.packet(900, None, ["Pit Limiter", "DRS"], "white")),
+                         (900, None, frozenset({"Pit Limiter", "DRS"}), "white"))
+        self.assertEqual(example.FLAGS, telemetry.FLAGS)
 
 
 class PassiveSocketTest(unittest.TestCase):
@@ -357,7 +398,7 @@ class PassiveSocketTest(unittest.TestCase):
         self.assertIsNone(next(stream))  # bound, idle
         self.send(port, b"junk", outgauge_packet(4000, 1024))
         samples = [next(stream) for _ in range(2)]
-        self.assertIn((4000, 8000, frozenset({"ABS"})), samples)
+        self.assertIn((4000, 8000, frozenset({"ABS"}), None), samples)
         stop.set()
         self.assertEqual(list(stream), [])
 
@@ -380,9 +421,13 @@ class PassiveSocketTest(unittest.TestCase):
             sender.sendto(b'{"v": 1, "rpm": NaN}', ("127.0.0.1", port))
             example.send(sender, port, 5000, 8000, ["Traction Control"])
             example.send(sender, port, 3000)
-        samples = [next(stream) for _ in range(3)]
-        self.assertIn((5000, 8000, frozenset({"Traction Control"})), samples)
-        self.assertIn((3000, 7000, frozenset()), samples)
+            example.send(sender, port, 2000, None, ["Pit Limiter"], "blue")
+            sender.sendto(custom_packet(rpm=2000, flag="red"), ("127.0.0.1", port))
+        samples = [next(stream) for _ in range(5)]
+        self.assertIn((5000, 8000, frozenset({"Traction Control"}), None), samples)
+        self.assertIn((3000, 7000, frozenset(), None), samples)
+        self.assertIn((2000, 7000, frozenset({"Pit Limiter"}), "blue"), samples)
+        self.assertEqual(samples.count(None), 2)
         stop.set()
         self.assertEqual(list(stream), [])
 

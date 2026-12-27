@@ -17,7 +17,12 @@ _PROFILE_INTERVAL = 0.25
 _STALE_INTERVAL = 0.4
 _THRESHOLDS = slice(41, 51)
 _IDLE_REPORT = bytes.fromhex("91 04 00 00 00 a0 10 00 00 64") + bytes(52)
-_BUTTON_BITS = {"ABS": 0x01, "Traction Control": 0x02}
+# Byte 5 low nibble and the byte 16 flag codes. ABS and TC are captured;
+# Pit Limiter, DRS and the flag codes come from offline protocol evidence and
+# are not yet verified on a physical GTS.
+_BUTTON_BITS = {"ABS": 0x01, "Traction Control": 0x02, "Pit Limiter": 0x04, "DRS": 0x08}
+FLAGS = ("green", "blue", "yellow", "black", "white")
+_FLAG_CODES = {name: code for code, name in enumerate(FLAGS, 1)}
 
 
 @contextmanager
@@ -34,12 +39,14 @@ def _reserve_rpm_output():
 def _rpm_report(sample, thresholds):
     if sample is None:
         return _IDLE_REPORT
+    # (rpm, redline), (rpm, redline, events) or (rpm, redline, events, flag).
     rpm, redline = sample[:2]
-    events = sample[2] if len(sample) == 3 else ()
+    events = sample[2] if len(sample) >= 3 else ()
+    flag = _FLAG_CODES.get(sample[3], 0) if len(sample) >= 4 else 0
     # The event bits share byte 5 with the RPM stage in the high nibble.
     button_bits = sum(bit for name, bit in _BUTTON_BITS.items() if name in events)
     rpm_known = type(rpm) is int and rpm > 0 and type(redline) is int and redline > 0
-    if not rpm_known and not button_bits:
+    if not rpm_known and not button_bits and not flag:
         return _IDLE_REPORT
     report = bytearray(_IDLE_REPORT)
     if rpm_known:
@@ -49,8 +56,10 @@ def _rpm_report(sample, thresholds):
         report[5] = stage << 4
         report[14] = fraction
     report[5] |= button_bits
-    # This live flag was set in every captured in-game telemetry report.
+    # This live marker was set in every captured in-game telemetry report.
+    # Offline evidence instead reads byte 15 as completed laps; kept at 0x01.
     report[15] = 0x01
+    report[16] = flag
     return bytes(report)
 
 
@@ -75,10 +84,12 @@ def _check_write(fd, profile):
 
 
 def run_rpm_lights(
-    profile: WheelProfile, samples: Iterable[tuple[int, int] | tuple[int, int | None, frozenset[str]] | None],
+    profile: WheelProfile,
+    samples: Iterable[tuple[int, int] | tuple[int, int | None, frozenset[str]]
+                      | tuple[int, int | None, frozenset[str], str | None] | None],
     stop: Event,
 ) -> None:
-    """Consume RPM and optional button activity while the launcher owns the bridge."""
+    """Consume RPM, optional button activity and an optional flag name (FLAGS) while the launcher owns the bridge."""
     if stop.is_set():
         return
     with _reserve_rpm_output():

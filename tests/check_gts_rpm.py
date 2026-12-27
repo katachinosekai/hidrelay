@@ -40,17 +40,49 @@ class ReportTest(unittest.TestCase):
         for sample in (None, (0, 8000), (4000, 0), (-100, 8000)):
             self.assertEqual(rpm._rpm_report(sample, THRESHOLDS), IDLE)
 
-    def test_ac_button_events_preserve_rpm_stage_and_ignore_unverified_flags(self):
+    def test_button_events_preserve_rpm_stage_and_ignore_unknown_labels(self):
         original = rpm._rpm_report((7400, 8000), THRESHOLDS)
         for events, bits in (
             (frozenset({"ABS"}), 1),
             (frozenset({"Traction Control"}), 2),
-            (frozenset({"ABS", "Traction Control", "Pit Limiter", "DRS", "Flag"}), 3),
+            (frozenset({"Pit Limiter"}), 4),
+            (frozenset({"DRS"}), 8),
+            (frozenset({"Pit Limiter", "DRS"}), 0x0c),
+            (frozenset({"ABS", "Traction Control", "Pit Limiter", "DRS", "Flag", "abs"}), 0x0f),
+            (frozenset({"Flag", "yellow"}), 0),
             (frozenset(), 0),
         ):
             with self.subTest(events=events):
                 active = rpm._rpm_report((7400, 8000, events), THRESHOLDS)
                 self.assertEqual(active, original[:5] + bytes([0x50 | bits]) + original[6:])
+
+    def test_flag_codes_in_byte_16_keep_the_rest_of_the_report(self):
+        self.assertEqual(rpm.FLAGS, ("green", "blue", "yellow", "black", "white"))
+        original = rpm._rpm_report((7400, 8000, frozenset({"DRS"})), THRESHOLDS)
+        self.assertEqual(rpm._rpm_report((7400, 8000, frozenset({"DRS"}), None), THRESHOLDS), original)
+        for flag, code in (("green", 1), ("blue", 2), ("yellow", 3), ("black", 4), ("white", 5),
+                           (None, 0), ("red", 0), ("Yellow", 0), (3, 0)):
+            with self.subTest(flag=flag):
+                report = rpm._rpm_report((7400, 8000, frozenset({"DRS"}), flag), THRESHOLDS)
+                self.assertEqual(report, original[:16] + bytes([code]) + original[17:])
+                self.assertEqual(report[5], 0x58)
+
+    def test_rpm_stage_combines_with_every_light_bit(self):
+        for speed, stage in ((850, 0xa0), (7400, 0x50), (7900, 0x00)):
+            plain = rpm._rpm_report((speed, 8000), THRESHOLDS)
+            for name, bit in rpm._BUTTON_BITS.items():
+                with self.subTest(rpm=speed, light=name):
+                    report = rpm._rpm_report((speed, 8000, frozenset({name}), "blue"), THRESHOLDS)
+                    self.assertEqual(report, plain[:5] + bytes([stage | bit]) + plain[6:16] + b"\x02" + plain[17:])
+
+    def test_flag_or_lights_work_without_a_car_redline(self):
+        flag = rpm._rpm_report((7400, None, frozenset(), "white"), THRESHOLDS)
+        self.assertEqual(flag, IDLE[:15] + b"\x01\x05" + IDLE[17:])
+        pit = rpm._rpm_report((0, None, frozenset({"Pit Limiter"}), None), THRESHOLDS)
+        self.assertEqual(pit, IDLE[:5] + b"\xa4" + IDLE[6:15] + b"\x01" + IDLE[16:])
+        for sample in ((7400, None, frozenset(), None), (7400, None, frozenset({"Flag"}), "red"),
+                       (0, 8000, frozenset(), None)):
+            self.assertEqual(rpm._rpm_report(sample, THRESHOLDS), IDLE)
 
     def test_button_events_work_without_a_car_redline(self):
         event = rpm._rpm_report((7400, None, frozenset({"ABS"})), THRESHOLDS)
@@ -136,6 +168,22 @@ class WriterTest(unittest.TestCase):
         self.sleep.assert_called_once()
         self.assertEqual(self.get_profile.call_count, 3)
         self.assertEqual(self.simpro.call_count, 6)
+
+    def test_stale_telemetry_clears_lights_and_flag(self):
+        def samples():
+            yield (7400, 8000, frozenset({"Pit Limiter", "DRS"}), "yellow")
+            self.advance(0.030)
+            yield (7400, None, frozenset(), "black")
+            self.advance(0.410)
+            yield None
+            self.stop.set()
+            yield None
+
+        self.run_samples(samples())
+        reports = [report for _, report in self.writes]
+        # The stale clear, then the exit clean-up.
+        self.assertEqual([(r[5], r[16]) for r in reports], [(0x5c, 3), (0xa0, 4), (0xa0, 0), (0xa0, 0)])
+        self.assertEqual(reports[2:], [IDLE, IDLE])
 
     def test_missing_telemetry_does_not_write(self):
         self.run_samples([None, (0, 8000), None])

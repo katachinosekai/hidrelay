@@ -1,5 +1,5 @@
-"""Loopback UDP RPM and driver assist telemetry for Assetto Corsa, F1, Forza, DiRT Rally 2.0,
-EA WRC, OutGauge (Live for Speed, BeamNG.drive) and custom helpers (docs/telemetry-input.md)."""
+"""Loopback UDP RPM, driver aid, pit limiter, DRS and flag telemetry for Assetto Corsa, F1,
+Forza, DiRT Rally 2.0, EA WRC, OutGauge (Live for Speed, BeamNG.drive) and custom helpers (docs/telemetry-input.md)."""
 
 import configparser
 from contextlib import contextmanager, suppress
@@ -27,6 +27,8 @@ _UINT32 = struct.Struct("<I")
 
 # Kunos RTCarInfo defines in-action flags separately from enabled flags.
 # https://docs.google.com/document/d/1KfkZiIluXZ6mMhLWfDX1qAGbvhGRC3ZUzjVIt5FQpp4/pub
+# RTCarInfo has no DRS or race flag field, and isEngineLimiterOn is not
+# documented as the pit limiter, so AC reports only ABS and TC.
 _AC_BUTTON_FLAGS = ((21, "ABS"), (22, "Traction Control"))
 
 
@@ -134,7 +136,7 @@ def _ac_samples(stop, port, max_rpm, include_buttons):
                         yield None
                     elif include_buttons:
                         buttons = frozenset(label for offset, label in _AC_BUTTON_FLAGS if packet[offset] == 1)
-                        yield rpm, redline, buttons
+                        yield rpm, redline, buttons, None
                     else:
                         yield (rpm, redline) if redline is not None else None
             finally:
@@ -145,13 +147,15 @@ def _ac_samples(stop, port, max_rpm, include_buttons):
 # ---------------------------------------------------------------------------
 # Passive UDP sources. The game sends to 127.0.0.1; we only listen and never
 # reply. Each parser takes one datagram and returns (rpm, redline or None,
-# frozenset of active button labels) or None for anything malformed.
+# frozenset of active button labels, flag name or None) or None for anything
+# malformed. Button labels and flag names are those gts_rpm acts on.
 # ---------------------------------------------------------------------------
 CUSTOM_PORT = 20800
 DEFAULT_PORTS = {"f1": 20777, "forza": 5300, "dirt-rally-2": 20777, "ea-wrc": 20777, "outgauge": 4444,
                  "custom": CUSTOM_PORT}
 PASSIVE_SOURCES = frozenset(DEFAULT_PORTS)
 _NO_BUTTONS = frozenset()
+FLAGS = ("green", "blue", "yellow", "black", "white")
 
 
 def _rpm_value(value):
@@ -176,20 +180,30 @@ class _F1Parser:
     - Packet 6 Car Telemetry: 22 x 60 byte cars, engineRPM u16 at +16, then 3
       trailing bytes: 1347 bytes (2022), 1352 (2023+; the 2023 size is stated
       in the F1 23 spec, 2024/2025 use the same struct per the F1 24 gist).
+      m_drs u8 at +18 ("0 = off, 1 = on") is reported as "DRS".
     - Packet 7 Car Status: maxRPM u16 at +17; 47 byte cars (2022, 1058 bytes)
-      or 55 byte cars (2023+, 1239 bytes).
+      or 55 byte cars (2023+, 1239 bytes). m_pitLimiterStatus u8 at +4
+      ("0 = off, 1 = on") is reported as "Pit Limiter" and m_vehicleFiaFlags
+      s8 at +28 ("-1 = invalid/unknown, 0 = none, 1 = green, 2 = blue,
+      3 = yellow", plus "4 = red" in 2022) as the flag; red and unknown show
+      no flag. Offsets follow the field order in the F1 23 README and the
+      cm-telemetry f1_2022 structs above; both layouts match up to +28.
     The official EA forum posts (forums.ea.com "F1 24/25 UDP Specification")
     were not retrievable (HTTP 403), so 2024/2025 sizes are unconfirmed there;
     mismatched sizes are simply ignored. No in-action ABS/TC flag exists, so no
-    button labels are reported.
+    ABS/TC labels are reported. Status values are kept until the next status
+    packet, like maxRPM.
     """
     _HEADER = struct.Struct("<HBBBBBQfIIBB")      # 2023+
     _HEADER_2022 = struct.Struct("<HBBBBQfIBB")
     # packet format -> (header, telemetry size, status size)
     _SIZES = {2022: (24, 1347, 1058), 2023: (29, 1352, 1239), 2024: (29, 1352, 1239), 2025: (29, 1352, 1239)}
+    _FIA_FLAGS = {1: "green", 2: "blue", 3: "yellow"}
 
     def __init__(self):
         self.max_rpm = None
+        self.pit_limiter = False
+        self.flag = None
 
     def __call__(self, packet):
         if len(packet) < 24:
@@ -205,13 +219,20 @@ class _F1Parser:
         if player >= 22:
             return None
         if packet_id == 7 and len(packet) == status_size:
-            entry = (status_size - header) // 22
-            self.max_rpm = _redline_value(struct.unpack_from("<H", packet, header + player * entry + 17)[0])
+            car = header + player * ((status_size - header) // 22)
+            self.max_rpm = _redline_value(struct.unpack_from("<H", packet, car + 17)[0])
+            self.pit_limiter = packet[car + 4] == 1
+            self.flag = self._FIA_FLAGS.get(struct.unpack_from("<b", packet, car + 28)[0])
             return None
         if packet_id != 6 or len(packet) != telemetry_size:
             return None
-        rpm = _rpm_value(struct.unpack_from("<H", packet, header + player * 60 + 16)[0])
-        return None if rpm is None else (rpm, self.max_rpm, _NO_BUTTONS)
+        car = header + player * 60
+        rpm = _rpm_value(struct.unpack_from("<H", packet, car + 16)[0])
+        if rpm is None:
+            return None
+        lights = frozenset(label for label, on in (("Pit Limiter", self.pit_limiter), ("DRS", packet[car + 18] == 1))
+                           if on)
+        return rpm, self.max_rpm, lights, self.flag
 
 
 def _forza(packet):
@@ -234,7 +255,7 @@ def _forza(packet):
     if race_on != 1:
         return None
     rpm = _rpm_value(rpm)
-    return None if rpm is None else (rpm, _redline_value(max_rpm), _NO_BUTTONS)
+    return None if rpm is None else (rpm, _redline_value(max_rpm), _NO_BUTTONS, None)
 
 
 def _dirt_rally_2(packet):
@@ -255,7 +276,7 @@ def _dirt_rally_2(packet):
         return None
     rpm, max_rpm = struct.unpack_from("<f", packet, 148)[0], struct.unpack_from("<f", packet, 252)[0]
     rpm = _rpm_value(rpm * 10)
-    return None if rpm is None else (rpm, _redline_value(max_rpm * 10), _NO_BUTTONS)
+    return None if rpm is None else (rpm, _redline_value(max_rpm * 10), _NO_BUTTONS, None)
 
 
 def _ea_wrc(packet):
@@ -277,14 +298,15 @@ def _ea_wrc(packet):
     max_rpm = _redline_value(max_rpm)
     if rpm is None or max_rpm is None or rpm > max_rpm * 1.5:
         return None
-    return rpm, max_rpm, _NO_BUTTONS
+    return rpm, max_rpm, _NO_BUTTONS, None
 
 
 # Live for Speed InSim.txt DL_ enum, bit numbers: DL_SHIFT 0, DL_FULLBEAM 1,
 # DL_HANDBRAKE 2, DL_PITSPEED 3, DL_TC 4, ..., DL_ABS 10, DL_SPARE 11
 # (https://lfs.net/programmer/insim; BeamNG sets ABS/TC while active:
-# https://www.beamng.com/goto/post?id=1072649).
-_OUTGAUGE_BUTTONS = ((16, "Traction Control"), (1024, "ABS"))
+# https://www.beamng.com/goto/post?id=1072649). DL_PITSPEED is the
+# "pit speed limiter" light. OutGauge carries no DRS or race flag field.
+_OUTGAUGE_BUTTONS = ((16, "Traction Control"), (1024, "ABS"), (8, "Pit Limiter"))
 
 
 def _outgauge(packet):
@@ -305,13 +327,13 @@ def _outgauge(packet):
     if rpm is None:
         return None
     lights = struct.unpack_from("<I", packet, 44)[0]
-    return rpm, None, frozenset(label for bit, label in _OUTGAUGE_BUTTONS if lights & bit)
+    return rpm, None, frozenset(label for bit, label in _OUTGAUGE_BUTTONS if lights & bit), None
 
 
 # Custom telemetry: one UTF-8 JSON object per datagram, documented in docs/telemetry-input.md.
 # Light names are the button labels the other readers report and the GTS output acts on.
 CUSTOM_MAX_PACKET = 512
-CUSTOM_LIGHTS = frozenset({"ABS", "Traction Control"})
+CUSTOM_LIGHTS = frozenset({"ABS", "Traction Control", "Pit Limiter", "DRS"})
 
 
 def _reject_constant(name):
@@ -324,12 +346,13 @@ def _number(value):
 
 
 def _custom(packet):
-    """Custom JSON packet: {"v": 1, "rpm": 6500, "redline": 8000, "lights": ["ABS"]}.
+    """Custom JSON packet: {"v": 1, "rpm": 6500, "redline": 8000, "lights": ["ABS"], "flag": "yellow"}.
 
     Datagrams over 512 bytes, invalid UTF-8 or JSON, non-objects, versions other
-    than 1, NaN/Infinity, booleans or other wrong types, and out-of-range values
-    are dropped. Unknown keys and unknown light names are ignored. Without a
-    redline the manual limit applies.
+    than 1, NaN/Infinity, booleans or other wrong types, out-of-range values and
+    flags other than FLAGS or null are dropped. Unknown keys and unknown light
+    names are ignored. Without a redline the manual limit applies. "flag" was
+    added to version 1 as an optional key, so older helpers stay valid.
     """
     if len(packet) > CUSTOM_MAX_PACKET:
         return None
@@ -352,7 +375,10 @@ def _custom(packet):
     lights = data.get("lights", [])
     if type(lights) is not list or any(type(light) is not str for light in lights):
         return None
-    return rpm, redline, CUSTOM_LIGHTS.intersection(lights)
+    flag = data.get("flag")
+    if flag is not None and (type(flag) is not str or flag not in FLAGS):
+        return None
+    return rpm, redline, CUSTOM_LIGHTS.intersection(lights), flag
 
 
 def _passive_parser(source):
@@ -377,11 +403,11 @@ def _passive_samples(stop, source, port, max_rpm, include_buttons):
             if sample is None:
                 yield None
                 continue
-            rpm, redline, buttons = sample
+            rpm, redline, buttons, flag = sample
             if redline is None:
                 redline = max_rpm
             if include_buttons:
-                yield rpm, redline, buttons
+                yield rpm, redline, buttons, flag
             else:
                 yield (rpm, redline) if redline is not None else None
 
@@ -390,7 +416,8 @@ def rpm_samples(source, stop, *, max_rpm=None, port=None, include_buttons=False)
     """Yield (current RPM, redline RPM) or None while no usable data arrives.
 
     With include_buttons, yield (current RPM, redline RPM or None, active
-    button labels as a frozenset) for every valid telemetry frame.
+    button labels as a frozenset, flag name from FLAGS or None) for every
+    valid telemetry frame.
     Stop accepts a callable or an Event. Close the iterator to release the
     socket immediately when the consumer stops before requesting another sample.
     """

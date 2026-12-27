@@ -1,7 +1,7 @@
 # Custom telemetry input
 
-HIDRelay can drive the GTS RPM lights and the ABS and Traction Control
-button effects from your own program. Use this for games HIDRelay has no
+HIDRelay can drive the GTS RPM lights and the ABS, Traction Control, Pit
+Limiter, DRS and Flag button effects from your own program. Use this for games HIDRelay has no
 reader for: write a small helper that reads the game's telemetry and sends
 HIDRelay one short UDP packet per update. This is the **custom** source.
 
@@ -29,6 +29,7 @@ Each UDP datagram carries exactly one UTF-8 JSON object, at most 512 bytes.
 
 ```json
 {"v": 1, "rpm": 6500, "redline": 8000, "lights": ["ABS"]}
+{"v": 1, "rpm": 4200, "lights": ["Pit Limiter"], "flag": "yellow"}
 ```
 
 | Key | Type | Required | Meaning |
@@ -36,17 +37,28 @@ Each UDP datagram carries exactly one UTF-8 JSON object, at most 512 bytes.
 | `v` | integer | yes | Format version; must be `1` |
 | `rpm` | number | yes | Current engine RPM, 0 to 30000 |
 | `redline` | number | no | RPM that counts as 100%, 1 to 30000. Without it, the fallback redline (`--gts-max-rpm`) applies. |
-| `lights` | list of strings | no | Driver aids that are intervening now: `"ABS"`, `"Traction Control"`. Leave a name out to turn its effect off. |
+| `lights` | list of strings | no | Lights that are on now: `"ABS"`, `"Traction Control"` (driver aids intervening), `"Pit Limiter"`, `"DRS"`. Names are case-sensitive. Leave a name out to turn its effect off. |
+| `flag` | string or `null` | no | Flag shown now: `"green"`, `"blue"`, `"yellow"`, `"black"` or `"white"`. `null` or leaving it out means no flag. Send one flag; if several apply, pick the first of that order. |
 
 HIDRelay drops a packet, without stopping, when it is larger than 512 bytes,
 is not valid UTF-8 JSON, is not an object, has a `v` other than `1`, or has
-a missing, out-of-range or wrongly typed value. `NaN`, `Infinity`, and
+a missing, out-of-range or wrongly typed value, including a `flag` that is
+not one of the five names (lowercase) or `null`. `NaN`, `Infinity`, and
 `true`/`false` in place of a number are wrong types. Unknown keys and
 unknown light names are ignored, so a helper can add its own fields.
 Numbers are rounded to whole RPM.
 
-A future format will use a new `v`; version 1 packets keep working as
-described here.
+`flag` and the `"Pit Limiter"` and `"DRS"` lights were added to version 1
+as optional values; packets without them mean the same as before, so `v`
+stays `1`. A future incompatible format will use a new `v`; version 1
+packets keep working as described here.
+
+## Which buttons light up
+
+A light or flag only shows on buttons whose saved effect in the Lighting
+tab is **ABS**, **Traction Control**, **Pit Limiter**, **DRS** or **Flag**
+to match. Pit Limiter, DRS and Flag are based on protocol notes and are
+not yet verified on a physical GTS; ABS and Traction Control are.
 
 ## Rate
 
@@ -60,7 +72,10 @@ the Python standard library and sweeps the rev bar up and down:
 
 ```sh
 python3 examples/send_telemetry.py --redline 8000 --hz 30
+python3 examples/send_telemetry.py --pit --drs --flag yellow
 ```
+
+`--pit`, `--drs` and `--flag NAME` keep those lights on while it sweeps.
 
 Start the game with `--gts-rpm custom` first, then run the example in a
 terminal. Press Ctrl+C to stop it.
@@ -69,12 +84,13 @@ terminal. Press Ctrl+C to stop it.
 
 A helper can send OutGauge packets instead and use `--gts-rpm outgauge`
 (port 4444): 92 bytes (96 with an ID), RPM as a little-endian float32 at
-byte 16, and ShowLights as a little-endian uint32 at byte 44 (bit 4 is
-Traction Control, bit 10 is ABS). OutGauge carries no redline, so set
+byte 16, and ShowLights as a little-endian uint32 at byte 44 (bit 3 is
+Pit Limiter, bit 4 is Traction Control, bit 10 is ABS). OutGauge has no
+DRS or flag field. OutGauge carries no redline, so set
 **Fallback redline**.
 
 ## Limits
 
-This input drives only the GTS RPM lights and the ABS and Traction Control
-button effects. It does not carry force feedback, steering, or any other
+This input drives only the GTS RPM lights and the ABS, Traction Control,
+Pit Limiter, DRS and Flag button effects. It does not carry force feedback, steering, or any other
 wheel setting, and HIDRelay reads nothing else from it.
