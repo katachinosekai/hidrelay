@@ -1,6 +1,6 @@
 # HIDRelay
 
-HIDRelay (formerly Simagic Bridge) lets you use a SIMAGIC Alpha wheelbase
+HIDRelay lets you use a SIMAGIC Alpha wheelbase
 with force feedback in Linux racing games. It reads steering and button inputs from the physical
 wheel, presents them to the game as a virtual wheel, and sends the game's
 force-feedback commands back to the wheelbase.
@@ -64,28 +64,11 @@ including [Nobara's Easy Anti-Cheat (EAC) kernel](https://wiki.nobaraproject.org
 · [Lighting](COMMUNITY.md#lighting)
 · [Development and diagnostics](docs/development.md)
 
-## System services and changes
-
-The bridge runs under your account when you start it from the app or Steam.
-Optional setup uses your existing package manager and device permission
-rules. [How the bridge talks to the wheel and what setup changes](docs/how-it-works.md)
-
 ## Trademarks
 
 HIDRelay is not affiliated with or endorsed by SIMAGIC. SIMAGIC is a
 trademark of its owner. Device and product names are used only to describe
 compatibility.
-
-## Coming from Simagic Bridge
-
-HIDRelay is the new name of Simagic Bridge. The 0.2.x updater can't install
-this release: download it, extract it, and run `./install.sh` once. The
-`hidrelay-gui` and `hidrelay-run` launchers replace `simagic-ffb-gui` and
-`simagic-ffb-run`. The old launcher names, including Steam launch options
-that use `simagic-ffb-run`, still work for one more release; switch them to
-`hidrelay-run`. Settings and logs are copied once from the old
-`assetto-corsa-ffb` folders. See
-[Coming from Simagic Bridge](COMMUNITY.md#coming-from-simagic-bridge).
 
 ## AI contribution
 
