@@ -2,6 +2,7 @@
 
 from contextlib import ExitStack, nullcontext
 from dataclasses import replace
+import rim_detection
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -12,7 +13,9 @@ from unittest.mock import patch
 from alpha_profile import DESCRIPTOR_SHA256, WheelProfile
 from bridge_state import reserve_wheel_access, runtime_dir
 import gts_rpm as rpm
-from gts_rpm_matrix import RpmPalette, render_matrix
+
+FIXTURES = Path(__file__).resolve().parent / "fixtures"
+LIVE = (FIXTURES / "gts-profile-sanitized-live.bin").read_bytes()
 
 
 PROFILE = WheelProfile("Alpha Ultimate", Path("/dev/input/event52"), Path("/dev/hidraw123"),
@@ -57,6 +60,8 @@ class ReportTest(unittest.TestCase):
 
 class WriterTest(unittest.TestCase):
     def setUp(self):
+        rim_detection.set_live_state(rim_detection.describe(5))  # simulated GTS rim
+        self.addCleanup(rim_detection.set_live_state, None)
         stack = ExitStack()
         self.addCleanup(stack.close)
         runtime = Path(stack.enter_context(TemporaryDirectory()))
@@ -64,22 +69,17 @@ class WriterTest(unittest.TestCase):
         usb = runtime / "device"
         usb.mkdir()
         self.profile = replace(PROFILE, usb_path=usb, usb_inode=usb.stat().st_ino)
-        baseline = bytearray(241)
-        baseline[0], baseline[54] = 0x90, 0x53
-        baseline[41:51] = THRESHOLDS
-        self.baseline = bytes(baseline)
-        self.signature = rpm.lighting.profile_signature(self.baseline)
+        self.baseline = LIVE
+        self.assertEqual(LIVE[41:51], THRESHOLDS)
         self.selected = stack.enter_context(patch.object(rpm, "_current_profile", return_value=self.profile))
         stack.enter_context(patch.object(rpm, "_device", return_value=nullcontext(21)))
         self.identity = stack.enter_context(patch.object(rpm, "_same_node", return_value=True))
         stack.enter_context(patch.object(rpm, "_require_same_device"))
         self.firmware = stack.enter_context(patch.object(rpm.lighting, "_verify_firmware"))
         self.simpro = stack.enter_context(patch.object(rpm.lighting, "_check_simpro_closed"))
-        stack.enter_context(patch.object(rpm.lighting, "_snapshot", wraps=rpm.lighting._snapshot))
+        self.check = stack.enter_context(
+            patch.object(rpm.lighting, "check_live_profile", wraps=rpm.lighting.check_live_profile))
         stack.enter_context(patch.object(rpm.lighting, "_node_identity", return_value=(1, 2, 3)))
-        self.enrollment = stack.enter_context(
-            patch.object(rpm.lighting, "_enrolled_signature", return_value=self.signature),
-        )
         self.get_stable_profile = stack.enter_context(
             patch.object(rpm.lighting, "_get_stable_profile", return_value=self.baseline),
         )
@@ -142,7 +142,6 @@ class WriterTest(unittest.TestCase):
         self.assertEqual(self.writes, [])
 
     def test_edited_profile_supplies_stored_stage_thresholds_to_rpm_writer(self):
-        self.enrollment.return_value = rpm.lighting._extended_signature(self.baseline)
         edited = bytearray(self.baseline)
         edited[41], edited[54] = 81, 0x54
         edited[231] = edited[234] = 10
@@ -151,25 +150,39 @@ class WriterTest(unittest.TestCase):
         self.assertEqual(self.writes[0][1][5], 0x90)
         self.assertEqual(self.writes[1][1], IDLE)
 
-    def test_rpm_output_uses_the_enrolled_v3_redline_and_rejects_an_unmatched_matrix(self):
-        edited = bytearray(self.baseline)
-        edited[50] = 99
-        stages = tuple(edited[41:50])
-        palette = RpmPalette(tuple(range(10, 1, -1)), (4,) * 9, (1,) * 9, True, 99)
-        edited[81:171] = render_matrix(palette, stages)
-        state = rpm.lighting._PaletteState(stages, palette)
-        self.enrollment.return_value = rpm.lighting._PaletteEnrollment(
-            rpm.lighting._palette_signature(edited), (state,),
-        )
-        self.get_stable_profile.return_value = self.get_profile.return_value = bytes(edited)
+    def test_rpm_output_needs_no_enrollment_but_the_same_profile_checks(self):
         self.run_samples([(7840, 8000)])
-        self.assertEqual([report[5] for _, report in self.writes], [0x10, 0xa0])
+        self.check.assert_called_once_with(self.baseline, node=(1, 2, 3))
+        self.assertEqual([report[5] for _, report in self.writes], [0x00, 0xa0])
         self.writes.clear()
-        edited[81] ^= 1
-        self.get_stable_profile.return_value = bytes(edited)
-        with self.assertRaisesRegex(ValueError, "does not match"):
+        for offset, value, message in ((81, 0x07, "RPM LED 1 stage 0 cell"), (231, 101, "Brightness")):
+            with self.subTest(offset=offset):
+                edited = bytearray(self.baseline)
+                edited[offset] = value
+                self.get_stable_profile.return_value = bytes(edited)
+                with self.assertRaisesRegex(rpm.lighting.ProfileCheckError, message):
+                    self.run_samples([(7840, 8000)])
+        rim_detection.set_live_state(rim_detection.describe(4))
+        self.get_stable_profile.return_value = self.baseline
+        with self.assertRaisesRegex(rim_detection.RimMismatch, "not GTS"):
             self.run_samples([(7840, 8000)])
         self.assertEqual(self.writes, [])
+
+    def test_documented_wheel_cleanup_during_output_is_tolerated(self):
+        leftovers = bytearray(self.baseline)
+        leftovers[8], leftovers[233], leftovers[60] = 0x9d, 0xa6, 0xf7
+        self.get_stable_profile.return_value = self.get_profile.return_value = bytes(leftovers)
+        cleaned = bytearray(leftovers)
+        cleaned[8], cleaned[233], cleaned[60] = 0x00, 0x32, 0x80
+
+        def samples():
+            yield (7900, 8000)
+            self.advance(0.300)
+            self.get_profile.return_value = bytes(cleaned)
+            yield (7000, 8000)
+
+        self.run_samples(samples())
+        self.assertEqual(len(self.writes), 3)
 
     def test_refuses_firmware_or_open_simpro_before_any_write(self):
         self.firmware.side_effect = ValueError("Unsupported firmware")

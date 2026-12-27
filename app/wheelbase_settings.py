@@ -18,6 +18,10 @@ from evdev import _input, ecodes
 
 from alpha_profile import HID_USB_ALPHA, WheelProfile, canonical_model, select_wheel
 from bridge_state import reserve_wheel_access
+from device_registry import BASES_BY_KEY, alpha_family_for_firmware
+from settings_gate import (
+    SettingsAccess, check_writable, clamp_changes, require_critical_confirmation, settings_access,
+)
 from motor import HIDIOCGFEATURE_64, HIDIOCGRAWINFO
 
 
@@ -91,13 +95,44 @@ class WheelbaseSettings:
     wheel_channel: int | None = None
     writable: bool = True
     verified_firmware: bool = True
+    access: SettingsAccess | None = None
+
+    @property
+    def writable_fields(self) -> frozenset:
+        if not self.writable:
+            return frozenset()
+        if self.access is None:
+            return frozenset(self.values)
+        return self.access.writable & frozenset(self.values)
+
+    @property
+    def tested(self) -> bool:
+        return self.access is None or self.access.tested
+
+    @property
+    def firmware_model(self):
+        return model_from_version_word(self._firmware_number)
+
+
+def model_from_version_word(word):
+    """Return the model name for a status version word, or None when unknown.
+
+    The bands live in device_registry.ALPHA_FIRMWARE_BANDS.
+    """
+    key = alpha_family_for_firmware(word)
+    return BASES_BY_KEY[key].name if key else None
 
 
 def _current_profile() -> WheelProfile:
     profile = select_wheel()
-    if not profile.verified or not profile.output_matches or profile.raw_path is None:
-        raise ValueError("Wheelbase settings require a verified SIMAGIC Alpha Ultimate in normal USB mode")
-    return profile
+    if profile.output_matches and profile.raw_path is not None:
+        if profile.verified:
+            return profile
+        # Untested Alpha-series bases: read known fields; writes follow settings_gate.
+        if settings_access(profile.family_key, profile.usb_serial).visible:
+            return profile
+    raise ValueError("Wheelbase settings require a recognized SIMAGIC Alpha-series base with the "
+                     "validated USB layout in normal USB mode")
 
 
 def _same_node(fd, path):
@@ -163,10 +198,23 @@ def _decode_settings(status, field_names):
     return values
 
 
+def _untested_snapshot(profile, status, firmware):
+    if alpha_family_for_firmware(firmware) != profile.family_key:
+        raise ValueError(f"The firmware reports a different model than the {profile.model} USB name. "
+                         "Settings stay hidden")
+    access = settings_access(profile.family_key, profile.usb_serial)
+    values = _decode_settings(status, [name for name in _FIELDS if name in access.visible])
+    return WheelbaseSettings(profile.model, f"v{firmware % 1000}", values, profile, firmware,
+                             wheel_channel=status[_WHEEL_CHANNEL_OFFSET], writable=bool(access.writable),
+                             verified_firmware=False, access=access)
+
+
 def _snapshot(profile, status):
     firmware = unpack_from("<H", status, _FIRMWARE_OFFSET)[0]
     if firmware in (0, 0xFFFF) or firmware % 1000 == 0:
-        raise ValueError("Alpha Ultimate reported an invalid firmware version")
+        raise ValueError(f"{profile.model} reported an invalid firmware version")
+    if not profile.verified:
+        return _untested_snapshot(profile, status, firmware)
     writable = _matches_settings_layout(profile)
     verified = _supports_writes(profile, firmware)
     if writable and not verified:
@@ -237,10 +285,58 @@ def _readback(fd, profile, expected):
     raise OSError("The wheelbase did not confirm the requested settings and preservation of related settings")
 
 
-def apply_settings(snapshot: WheelbaseSettings, changes: dict[str, int]) -> WheelbaseSettings:
+def _auto_restore(fd, profile, original, sent):
+    """Put back every sent group whose live bytes differ from the pre-write status."""
+    try:
+        for group in reversed(sent):
+            header, body = _GROUPS[group]
+            _require_same_device(fd, profile)
+            status = _read_status(fd)
+            if status[body] == original[body]:
+                continue
+            expected = status.copy()
+            expected[body] = original[body]
+            report = bytearray(_REPORT_LENGTH)
+            payload = header + original[body]
+            report[:len(payload)] = payload
+            _require_same_device(fd, profile)
+            if ioctl(fd, _HIDIOCSFEATURE_64, report, True) != len(report):
+                raise OSError("Incomplete restore request")
+            _readback(fd, profile, expected)
+    except (OSError, ValueError) as error:
+        return f" Automatic restore failed: {error}. Use Restore from backup"
+    return " The previous settings were restored automatically and read back"
+
+
+def restore_backup(snapshot: WheelbaseSettings, name: str | None = None, *,
+                   confirm_critical: bool = False) -> WheelbaseSettings:
+    """One-click restore of the newest (or named) backup, limited to writable fields."""
+    from wheelbase_backups import list_backups, load_backup
+
+    if name is None:
+        names = list_backups(snapshot)
+        if not names:
+            raise ValueError("No saved backups match this wheelbase and firmware")
+        name = names[0]
+    values = load_backup(snapshot, name)
+    changes = {key: value for key, value in values.items()
+               if key in snapshot.writable_fields and snapshot.values.get(key) != value}
+    return apply_settings(snapshot, changes, confirm_critical=confirm_critical)
+
+
+def apply_settings(snapshot: WheelbaseSettings, changes: dict[str, int], *,
+                   confirm_critical: bool = False) -> WheelbaseSettings:
+    """Apply changes. Untested models need ``confirm_critical`` for critical-field changes."""
     from wheelbase_backups import backup_label, save_backup
 
     changes = dict(changes)
+    untested = not snapshot.identity.verified
+    if untested:
+        changes, _ = clamp_changes(changes, SETTINGS)
+        # Refuse before opening the device for writing; re-checked against live state below.
+        requested = {name: value for name, value in changes.items() if snapshot.values.get(name) != value}
+        check_writable(snapshot.access or settings_access(None, None), requested)
+        require_critical_confirmation(snapshot.access, requested, snapshot.values, confirm_critical)
     for name, value in changes.items():
         _validate(name, value)
 
@@ -252,7 +348,11 @@ def apply_settings(snapshot: WheelbaseSettings, changes: dict[str, int]) -> Whee
             status = _read_status(fd)
             current = _snapshot(profile, status)
             _require_same_device(fd, profile)
-            if not current.writable and any(current.values.get(name) != value for name, value in changes.items()):
+            differing = {name: value for name, value in changes.items() if current.values.get(name) != value}
+            if untested and differing:
+                check_writable(current.access, differing)
+                require_critical_confirmation(current.access, differing, current.values, confirm_critical)
+            if not current.writable and differing:
                 raise ValueError("This Alpha Ultimate settings report is supported for readback only")
             if (current._firmware_number != snapshot._firmware_number or current.values != snapshot.values
                     or current.writable != snapshot.writable):
@@ -284,6 +384,8 @@ def apply_settings(snapshot: WheelbaseSettings, changes: dict[str, int]) -> Whee
             # Otherwise the maximum can go first, including when raising both.
             groups = (2, 1, 4) if angle < old_lock else (1, 2, 4)
             confirmed = False
+            original = status.copy()
+            sent = []
             try:
                 for group in groups:
                     _, body = _GROUPS[group]
@@ -296,12 +398,16 @@ def apply_settings(snapshot: WheelbaseSettings, changes: dict[str, int]) -> Whee
                         _check_rotation(profile, current_angle, lock)
                     report, expected = _settings_payload(group, status, group_changes)
                     _require_same_device(fd, profile)
+                    sent.append(group)
                     if ioctl(fd, _HIDIOCSFEATURE_64, report, True) != len(report):
-                        raise OSError("Incomplete Alpha Ultimate settings request")
+                        raise OSError(f"Incomplete {profile.model} settings request")
                     status = _readback(fd, profile, expected)
                     confirmed = True
             except (OSError, ValueError) as error:
                 prefix = "Some changes were confirmed before the operation stopped. " if confirmed else ""
-                raise OSError(f"{prefix}{error}. Before-change backup: {backup_label(backup)}. "
+                # The tested model keeps its single-report failure behavior; untested
+                # models restore what was sent before reporting the failure.
+                restored = _auto_restore(fd, profile, original, sent) if untested and sent else ""
+                raise OSError(f"{prefix}{error}.{restored}. Before-change backup: {backup_label(backup)}. "
                               "Refresh to read the current settings before retrying") from error
             return _snapshot(profile, status)

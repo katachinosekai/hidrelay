@@ -12,6 +12,7 @@ from fcntl import ioctl
 from evdev import ecodes as e
 
 from alpha_profile import select_wheel
+from device_consent import ffb_tier_allowed
 from local_gain import local_gain_enabled
 
 
@@ -23,15 +24,29 @@ PULSE_MS = 50
 RENEW_SECONDS = 0.025
 STALE_SECONDS = 0.130
 STALE_LOG_SECONDS = 5
+REJECT_LOG_SECONDS = 5
 WRITE_SECONDS = 0.008
 LIMIT = 150                 # Default bench amplitude, in the 10,000-unit scale.
 BENCH_LEVELS = (LIMIT, 300)
+# Shared budgets: constant plus sine, and the sum of all condition blocks.
 LIVE_STEERING_LIMIT = 240
 LIVE_DAMPER_LIMIT = 60
 STEERING_ONLY_LIMIT = LIVE_STEERING_LIMIT + LIVE_DAMPER_LIMIT
 NATIVE_LIMIT = 10000
 TRIAL_GAIN = 13107
+# Blocks that every arm and shutdown stops, even if this session never used them.
 BLOCKS = {e.FF_CONSTANT: 0x01, e.FF_DAMPER: 0x05}
+# Condition blocks share the damper's 0x03 parameter layout (checked against simagic-ff).
+CONDITION_BLOCKS = {e.FF_SPRING: 0x06, e.FF_FRICTION: 0x07, e.FF_INERTIA: 0x09}
+# The sine block and its 0x04 parameter encoding are not in simagic-ff; they are
+# verified on the Alpha Ultimate and on by default (--no-sine-effects).
+SINE_BLOCK = 0x02
+SINE_MIN_PERIOD_MS = 20
+# Teardown reports, absent from simagic-ff; verified on the Alpha Ultimate and on
+# by default (--no-teardown-commands).
+CONTROL_REPORT = 0x0b
+CONTROL_STOP_ALL = 0x03
+DESTROY_REPORT = 0x45
 HID_USB_ALPHA = (0x03, 0x0483, 0x0522)
 HIDIOCGRAWINFO = 0x80084803  # _IOR('H', 0x03, struct hidraw_devinfo) on this PC.
 HIDIOCGFEATURE_64 = 0xC0404807
@@ -62,23 +77,26 @@ def signed_scale(value, gain, limit=LIMIT):
 
 
 def constant_report(value, gain, limit=LIMIT):
-    magnitude = signed_scale(value, gain, limit)
+    return pack_constant(signed_scale(value, gain, limit))
+
+
+def pack_constant(magnitude):
     return report(0x05, BLOCKS[e.FF_CONSTANT], *struct.pack("<h", magnitude))
 
 
-def damper_report(values, gain, *, native=False):
+def condition_units(values, gain, *, native=False):
+    """Condition parameters in device units, each capped on its own."""
     center, right, left, right_sat, left_sat, deadband = values
     if native:
-        return report(0x03, BLOCKS[e.FF_DAMPER], 0, *struct.pack(
-            "<3h3H",
+        return (
             signed_scale(center, 1, NATIVE_LIMIT),
             signed_scale(right, 1, NATIVE_LIMIT),
             signed_scale(left, 1, NATIVE_LIMIT),
             right_sat * NATIVE_LIMIT // 65535,
             left_sat * NATIVE_LIMIT // 65535,
             deadband * NATIVE_LIMIT // 65535,
-        ))
-    params = (
+        )
+    return (
         signed_scale(center, 1, 10000),
         signed_scale(right, gain, LIVE_DAMPER_LIMIT),
         signed_scale(left, gain, LIVE_DAMPER_LIMIT),
@@ -86,7 +104,90 @@ def damper_report(values, gain, *, native=False):
         min(int(left_sat * 10000 / 65535 * gain), LIVE_DAMPER_LIMIT),
         int(deadband * 10000 / 65535),
     )
-    return report(0x03, BLOCKS[e.FF_DAMPER], 0, *struct.pack("<6h", *params))
+
+
+def pack_condition(block, params, *, native=False):
+    return report(0x03, block, 0, *struct.pack("<3h3H" if native else "<6h", *params))
+
+
+def condition_report(block, values, gain, *, native=False):
+    return pack_condition(block, condition_units(values, gain, native=native), native=native)
+
+
+def damper_report(values, gain, *, native=False):
+    return condition_report(BLOCKS[e.FF_DAMPER], values, gain, native=native)
+
+
+def sine_units(values, gain, limit):
+    """Sine magnitude, offset, phase and period, with magnitude plus |offset| <= limit."""
+    magnitude, offset, phase, period = values
+    magnitude = signed_scale(magnitude, gain, limit)
+    offset = signed_scale(offset, gain, limit - magnitude)
+    return magnitude, offset, phase, period
+
+
+def pack_sine(params):
+    magnitude, offset, phase, period = params
+    return report(0x04, SINE_BLOCK, *struct.pack("<HhHI", magnitude, offset,
+                                                 phase * 36000 // 65536, period))
+
+
+def sine_report(values, gain, limit):
+    """Sine parameters: magnitude, signed offset, phase (1/100 degree), period (ms)."""
+    return pack_sine(sine_units(values, gain, limit))
+
+
+# Every block in a group draws from one shared force budget.
+STEERING_KINDS = (e.FF_CONSTANT, e.FF_PERIODIC)
+CONDITION_KINDS = (e.FF_DAMPER, *CONDITION_BLOCKS)
+
+
+def force_contribution(kind, params):
+    """Largest force, in device units, that a block's parameters can add."""
+    if kind == e.FF_CONSTANT:
+        return abs(params[0])
+    if kind == e.FF_PERIODIC:
+        return params[0] + abs(params[1])
+    coefficient = max(abs(params[1]), abs(params[2]))
+    # Zero coefficients add no force. Otherwise count the larger of the
+    # coefficient and the saturation, since either may bound the force.
+    return max(coefficient, params[3], params[4]) if coefficient else 0
+
+
+def _scaled(value, cap, total):
+    # Truncates toward zero, so the scaled contributions never sum above cap.
+    return value * cap // total if value >= 0 else -(-value * cap // total)
+
+
+def scale_params(kind, params, cap, total):
+    if kind == e.FF_CONSTANT:
+        return (_scaled(params[0], cap, total),)
+    if kind == e.FF_PERIODIC:
+        magnitude, offset, phase, period = params
+        return _scaled(magnitude, cap, total), _scaled(offset, cap, total), phase, period
+    center, right, left, right_sat, left_sat, deadband = params
+    return (center, _scaled(right, cap, total), _scaled(left, cap, total),
+            _scaled(right_sat, cap, total), _scaled(left_sat, cap, total), deadband)
+
+
+def share_budget(requested, cap):
+    """Scale every contributor down by cap/total when their total exceeds cap.
+
+    requested maps kind to its individually capped parameters. The rule is
+    proportional and deterministic: the same inputs always give the same output.
+    """
+    total = sum(force_contribution(kind, params) for kind, params in requested.items())
+    if total <= cap:
+        return dict(requested)
+    return {kind: scale_params(kind, params, cap, total) for kind, params in requested.items()}
+
+
+def control_report(action):
+    return report(CONTROL_REPORT, action)
+
+
+def destroy_report(block):
+    return report(DESTROY_REPORT, block)
 
 
 def output_profile(event_path, *, alpha_trial, local_gain=False, native=False):
@@ -94,6 +195,8 @@ def output_profile(event_path, *, alpha_trial, local_gain=False, native=False):
     eligible = profile.trial_allowed if alpha_trial or native else profile.verified
     if local_gain:
         eligible = profile.trial_allowed and local_gain_enabled(profile.diagnostics())
+    if eligible and not ffb_tier_allowed(profile):
+        raise ValueError(f"{profile.ffb.reason} Enable experimental force feedback for this wheelbase first.")
     if not eligible or profile.raw_path is None:
         raise ValueError("This Alpha wheel profile is ineligible for motor output in this mode. "
                          "Run the compatibility check for details.")
@@ -136,6 +239,25 @@ class HidOutput:
         os.close(self.fd)
 
 
+class LogLimiter:
+    """At most one log line per key per interval; counts the lines it skips."""
+
+    def __init__(self, interval=REJECT_LOG_SECONDS, clock=time.monotonic):
+        self.interval = interval
+        self.clock = clock
+        self.last = {}
+        self.suppressed = Counter()
+
+    def allow(self, key):
+        """Return None to skip the line, else the number of lines skipped since the last one."""
+        now = self.clock()
+        if now - self.last.get(key, float("-inf")) < self.interval:
+            self.suppressed[key] += 1
+            return None
+        self.last[key] = now
+        return self.suppressed.pop(key, 0)
+
+
 @dataclass
 class Effect:
     kind: int
@@ -151,7 +273,7 @@ class Motor:
     """Bounded output with a finite firmware pulse and a stale-input stop."""
 
     def __init__(self, output, clock=time.monotonic, *, steering_only=False, native=False, trial=False,
-                 alpha_trial=False):
+                 alpha_trial=False, sine=False, teardown=False):
         if alpha_trial and (native or trial or steering_only):
             raise ValueError("The Alpha compatibility trial requires bounded software force")
         self.output = output
@@ -159,6 +281,16 @@ class Motor:
         self.steering_only = steering_only
         self.native = native
         self.alpha_trial = alpha_trial
+        self.teardown = teardown
+        self.blocks = {**BLOCKS, **CONDITION_BLOCKS}
+        if sine:
+            self.blocks[e.FF_PERIODIC] = SINE_BLOCK
+        self.started_kinds = set()
+        # Force each block may currently add, from its last written parameters.
+        self.sent_force = {}
+        self.rejected_uploads = 0
+        self.reject_log = LogLimiter(clock=clock)
+        self.negative_coefficients = 0
         self.gain_limit = TRIAL_GAIN if trial else 65535
         self.gain_sent = None
         self.native_gain = 65535
@@ -178,7 +310,14 @@ class Motor:
         self.cpu_started = time.process_time()
         self.longest_write = 0
 
+    @property
+    def attached(self):
+        return self.output is not None
+
     def write(self, data):
+        if self.output is None:
+            # Detached: the wheel is gone, so effect changes only update state.
+            return
         start = time.perf_counter()
         self.output.write(data)
         self.longest_write = max(self.longest_write, time.perf_counter() - start)
@@ -199,6 +338,8 @@ class Motor:
         if self.native:
             self.send_native_gain(0)
         self.stop_all(required=True)
+        # Clear any firmware effect state left by an earlier session before re-arming.
+        self.send_teardown()
         if not self.alpha_trial:
             self.send_native_gain(65535)
 
@@ -206,31 +347,91 @@ class Motor:
         effect_id = self.playing.pop(kind, None)
         if effect_id in self.effects:
             self.effects[effect_id].renewed = None
-        self.write(operation_report(BLOCKS[kind], False))
+        self.sent_force.pop(kind, None)
+        self.write(operation_report(self.blocks[kind], False))
+
+    def stopping_kinds(self):
+        return [*BLOCKS, *(kind for kind in self.blocks
+                           if kind not in BLOCKS and kind in self.started_kinds)]
 
     def stop_all(self, *, required=False):
         # Attempt each stop independently, even if the first write fails.
         failed = None
-        for kind in BLOCKS:
+        for kind in self.stopping_kinds():
             try:
                 self.stop(kind)
             except OSError as error:
                 failed = error
-                logging.error("Could not send USB stop for block %#x: %s", BLOCKS[kind], error)
+                logging.error("Could not send USB stop for block %#x: %s", self.blocks[kind], error)
         if required and failed is not None:
             raise failed
+
+    def send_teardown(self):
+        """Best-effort firmware stop-all and effect release, after the per-block stops."""
+        if not self.teardown:
+            return False
+        try:
+            self.write(control_report(CONTROL_STOP_ALL))
+            for kind in self.stopping_kinds():
+                self.write(destroy_report(self.blocks[kind]))
+        except OSError as error:
+            # A failed report usually means the wheel is gone; skip the rest.
+            logging.error("Could not send USB teardown reports: %s", error)
+            return False
+        return True
+
+    def detach(self):
+        """Stop motor output after a disconnect and keep effect state for a re-attach."""
+        output = self.output
+        if output is None:
+            return
+        try:
+            # Stop every block this motor can drive, including condition and sine blocks.
+            for block in self.blocks.values():
+                try:
+                    # Best effort: a removed device rejects the write.
+                    output.write(operation_report(block, False))
+                except OSError:
+                    pass
+        finally:
+            self.output = None
+            self.gain_sent = None
+            self.sent_force.clear()
+            for effect in self.effects.values():
+                effect.renewed = None
+                effect.last_parameters = None
+                effect.dirty = True
+            output.close()
+
+    def attach(self, output):
+        """Resume on a verified wheel; playing effects restart on the next pump."""
+        if self.output is not None or self.ended:
+            raise ValueError("Motor output is already attached")
+        self.output = output
+        playing = dict(self.playing)
+        try:
+            self.prepare()
+            self.playing.update(playing)
+        except BaseException:
+            self.output = None
+            output.close()
+            raise
 
     def close(self):
         if self.ended:
             return
         self.ended = True
         try:
-            if not self.native:
+            if self.output is None:
+                pass
+            elif not self.native:
                 self.stop_all()
+                self.send_teardown()
             else:
                 self.stop_native()
         finally:
-            self.output.close()
+            if self.output is not None:
+                self.output.close()
             logging.info("USB output closed: packets_sent=%d peak_constant=%d/%d",
                          self.packets_sent, self.peak_constant, 10000)
             logging.info("Effect totals: constant_uploads=%d damper_uploads=%d constant_pulses=%d "
@@ -243,6 +444,12 @@ class Motor:
             logging.info("Bridge timing: elapsed_s=%.2f cpu_s=%.2f longest_usb_write_ms=%.2f",
                          time.perf_counter() - self.started,
                          time.process_time() - self.cpu_started, self.longest_write * 1000)
+            extra = {kind: self.uploads[kind] for kind in self.blocks if kind not in BLOCKS}
+            if any(extra.values()) or self.rejected_uploads:
+                logging.info("Extra effects: %s rejected_uploads=%d negative_coefficients=%d",
+                             " ".join(f"{e.FF[kind].lower()}_uploads={count}"
+                                      for kind, count in extra.items()),
+                             self.rejected_uploads, self.negative_coefficients)
 
     def stop_native(self):
         muted = False
@@ -254,22 +461,38 @@ class Motor:
         try:
             self.stop_all(required=True)
         except OSError:
+            self.send_teardown()
             return
         if muted:
             # Give the last finite pulse time to expire before restoring the
             # default firmware gain for another application.
             time.sleep(PULSE_MS / 1000)
+        self.send_teardown()
+        if muted:
             try:
                 self.write(gain_report(65535))
             except OSError as error:
                 logging.error("Could not reset default USB gain after STOP: %s", error)
 
     def upload(self, effect):
-        if effect.type not in BLOCKS:
-            return
+        """Record an effect. Return False when the bridge cannot play it."""
+        if effect.type not in self.blocks:
+            self.rejected_uploads += 1
+            return False
+        if effect.type == e.FF_PERIODIC:
+            periodic = effect.u.ff_periodic_effect
+            if periodic.waveform != e.FF_SINE or periodic.period == 0:
+                self.rejected_uploads += 1
+                name = e.FF.get(periodic.waveform, str(periodic.waveform))
+                name = name[0] if isinstance(name, tuple) else name
+                skipped = self.reject_log.allow(str(name))
+                if skipped is not None:
+                    logging.info("Rejected periodic effect id=%d waveform=%s period_ms=%d suppressed=%d",
+                                 effect.id, name, periodic.period, skipped)
+                return False
         self.uploads[effect.type] += 1
         if self.steering_only and effect.type != e.FF_CONSTANT:
-            return
+            return True
         previous = self.effects.get(effect.id)
         if previous is not None and previous.kind != effect.type:
             self.erase(effect.id)
@@ -282,16 +505,30 @@ class Motor:
                 magnitude = 0  # Only the one-axis directions seen by the bridge.
                 self.unsupported_directions += 1
             values = (magnitude,)
+        elif effect.type == e.FF_PERIODIC:
+            # The firmware magnitude is unsigned, so a negative magnitude becomes
+            # a half-cycle phase shift.
+            phase = periodic.phase
+            if periodic.magnitude < 0:
+                phase = (phase + 0x8000) & 0xffff
+            values = (min(abs(periodic.magnitude), 32767), periodic.offset, phase,
+                      max(periodic.period, SINE_MIN_PERIOD_MS))
         else:
             d = effect.u.ff_condition_effect[0]
-            values = (d.center, d.right_coeff, d.left_coeff, d.right_saturation,
-                      d.left_saturation, d.deadband)
+            right, left = d.right_coeff, d.left_coeff
+            if effect.type in CONDITION_BLOCKS and min(right, left) < 0:
+                # A negative spring, friction or inertia coefficient pushes the
+                # wheel away from rest. Never relay it.
+                self.negative_coefficients += 1
+                right, left = max(right, 0), max(left, 0)
+            values = (d.center, right, left, d.right_saturation, d.left_saturation, d.deadband)
         if previous is None:
             self.effects[effect.id] = Effect(effect.type, values, self.clock())
         else:
             previous.dirty |= previous.values != values
             previous.last_input = self.clock()
             previous.values = values
+        return True
 
     def erase(self, effect_id):
         effect = self.effects.pop(effect_id, None)
@@ -330,6 +567,8 @@ class Motor:
             effect.dirty = True
 
     def pump(self, *, check_active=None):
+        if self.output is None:
+            return
         if check_active is not None:
             check_active()
         playing = tuple(self.playing.items())
@@ -340,6 +579,14 @@ class Motor:
             if check_active is not None:
                 check_active()
             self.send_native_gain(self.native_gain)
+        allocation = self.allocation(self.clock())
+        for kind, effect_id in playing:
+            effect = self.effects[effect_id]
+            if kind in allocation and self.parameters(effect, allocation[kind]) != effect.last_parameters:
+                # A change elsewhere in the shared budget changes this block's share.
+                effect.dirty = True
+        # Lower forces go out before higher ones, so the sum stays within budget.
+        playing = sorted(playing, key=lambda item: self._raises_force(item[0], allocation))
         for kind, effect_id in playing:
             effect = self.effects[effect_id]
             now = self.clock()
@@ -347,18 +594,30 @@ class Motor:
                 continue
 
             starting = effect.renewed is None
-            if starting:
-                self.write(effect_report(BLOCKS[kind]))
-            if starting or (effect.dirty and (not self.gain or now - effect.written >= WRITE_SECONDS)):
-                parameters = self.parameters(effect)
-                if starting or parameters != effect.last_parameters:
-                    if check_active is not None:
-                        check_active()
-                    if self._stop_if_stale(kind, effect_id, effect, self.clock()):
+            write_parameters = starting or (effect.dirty and (not self.gain or now - effect.written >= WRITE_SECONDS))
+            if write_parameters:
+                params = allocation.get(kind) or self.requested(effect)
+                parameters = self.parameters(effect, params)
+                write_parameters = starting or parameters != effect.last_parameters
+                if write_parameters and not self._fits_budget(kind, params):
+                    # Another block still holds the share; retry on the next pump.
+                    if starting:
                         continue
-                    self.write(parameters)
-                    effect.last_parameters = parameters
-                    effect.written = self.clock()
+                    write_parameters = False
+                elif not write_parameters:
+                    effect.dirty = False
+            if starting:
+                self.started_kinds.add(kind)
+                self.write(effect_report(self.blocks[kind]))
+            if write_parameters:
+                if check_active is not None:
+                    check_active()
+                if self._stop_if_stale(kind, effect_id, effect, self.clock()):
+                    continue
+                self.write(parameters)
+                self.sent_force[kind] = force_contribution(kind, params)
+                effect.last_parameters = parameters
+                effect.written = self.clock()
                 effect.dirty = False
             now = self.clock()
             if self._stop_if_stale(kind, effect_id, effect, now):
@@ -369,7 +628,7 @@ class Motor:
                 # A slow USB report can consume the rest of the watchdog window.
                 if self._stop_if_stale(kind, effect_id, effect, self.clock()):
                     continue
-                self.write(operation_report(BLOCKS[kind], True))
+                self.write(operation_report(self.blocks[kind], True))
                 self.pulses[kind] += 1
                 effect.renewed = self.clock()
 
@@ -377,8 +636,9 @@ class Motor:
         age = now - effect.last_input
         if age < STALE_SECONDS:
             return False
+        self.sent_force.pop(kind, None)
         if effect.renewed is not None:
-            self.write(operation_report(BLOCKS[kind], False))
+            self.write(operation_report(self.blocks[kind], False))
             effect.renewed = None
             self._record_stale_stop(kind, effect_id, age, now)
         return True
@@ -394,13 +654,58 @@ class Motor:
         logging.info("Watchdog stopped %s effect_id=%d input_age_ms=%.0f constant_input_age_ms=%s",
                      e.FF[kind], effect_id, age * 1000, steering_age)
 
-    def parameters(self, effect):
+    def group_cap(self, kind):
+        if self.native:
+            return NATIVE_LIMIT
+        if kind in STEERING_KINDS:
+            return STEERING_ONLY_LIMIT if self.steering_only else LIVE_STEERING_LIMIT
+        return LIVE_DAMPER_LIMIT
+
+    def requested(self, effect):
+        """One block's parameters in device units, capped on its own."""
+        gain = 1 if self.native else self.gain
         if effect.kind == e.FF_CONSTANT:
-            if self.native:
-                return constant_report(effect.values[0], 1, NATIVE_LIMIT)
-            limit = STEERING_ONLY_LIMIT if self.steering_only else LIVE_STEERING_LIMIT
-            return constant_report(effect.values[0], self.gain, limit)
-        return damper_report(effect.values, self.gain, native=self.native)
+            return (signed_scale(effect.values[0], gain, self.group_cap(e.FF_CONSTANT)),)
+        if effect.kind == e.FF_PERIODIC:
+            return sine_units(effect.values, gain, self.group_cap(e.FF_PERIODIC))
+        return condition_units(effect.values, self.gain, native=self.native)
+
+    def allocation(self, now):
+        """Shared-budget parameters for every fresh playing block.
+
+        Constant and sine share the steering cap; damper, spring, friction and
+        inertia share the condition cap. A group over its cap scales every
+        member down by the same cap/total ratio.
+        """
+        groups = ({}, {})
+        for kind, effect_id in self.playing.items():
+            effect = self.effects.get(effect_id)
+            if effect is None or now - effect.last_input >= STALE_SECONDS:
+                continue
+            groups[kind in CONDITION_KINDS][kind] = self.requested(effect)
+        allocation = {}
+        for kinds, group in zip((STEERING_KINDS, CONDITION_KINDS), groups):
+            allocation.update(share_budget(group, self.group_cap(kinds[0])))
+        return allocation
+
+    def _raises_force(self, kind, allocation):
+        params = allocation.get(kind)
+        planned = 0 if params is None else force_contribution(kind, params)
+        return planned > self.sent_force.get(kind, 0)
+
+    def _fits_budget(self, kind, params):
+        group = CONDITION_KINDS if kind in CONDITION_KINDS else STEERING_KINDS
+        others = sum(force for other, force in self.sent_force.items() if other in group and other != kind)
+        return others + force_contribution(kind, params) <= self.group_cap(kind)
+
+    def parameters(self, effect, params=None):
+        if params is None:
+            params = self.requested(effect)
+        if effect.kind == e.FF_CONSTANT:
+            return pack_constant(*params)
+        if effect.kind == e.FF_PERIODIC:
+            return pack_sine(params)
+        return pack_condition(self.blocks[effect.kind], params, native=self.native)
 
 
 def bench_pulse(motor, level=LIMIT):

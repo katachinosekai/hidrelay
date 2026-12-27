@@ -7,13 +7,18 @@ from pathlib import Path
 import re
 import stat
 
+from device_registry import (
+    ALPHA_ULTIMATE_DESCRIPTOR_SHA256, BASES, FFB_EXPERIMENTAL, FfbPolicy, ffb_policy,
+    identify_base,
+)
+
 USB_ID = "0483:0522"
 HID_USB_ALPHA = (0x03, 0x0483, 0x0522)
-DESCRIPTOR_SHA256 = "df322f37912fd5a0bf2da4d98ece10f932214a5160def841161d23fa8a0cc157"
+DESCRIPTOR_SHA256 = ALPHA_ULTIMATE_DESCRIPTOR_SHA256
 USB_DEVICES = Path("/sys/bus/usb/devices")
 INPUT_CLASS = Path("/sys/class/input")
 DEVICES = Path("/dev")
-MODELS = {name.lower(): name for name in ("Alpha", "Alpha Mini", "Alpha Ultimate")}
+MODELS = {base.name.lower(): base.name for base in BASES if base.protocol == "alpha"}
 EVENT_NAME = re.compile(r"event[0-9]+")
 RAW_NAME = re.compile(r"hidraw[0-9]+")
 USB_REVISION = re.compile(r"[0-9a-f]{4}")
@@ -30,10 +35,28 @@ class WheelProfile:
     descriptor_sha256: str | None
     usb_revision: str | None
     output_matches: bool
+    usb_serial: str | None = None
+
+    @property
+    def ffb(self) -> FfbPolicy:
+        """Force-feedback tier from the registry and the validated output layout."""
+        return ffb_policy(identify_base(0x0483, 0x0522, self.model),
+                          descriptor_sha256=self.descriptor_sha256, output_matches=self.output_matches,
+                          raw_available=self.raw_path is not None)
+
+    @property
+    def family_key(self) -> str | None:
+        family = identify_base(0x0483, 0x0522, self.model).family
+        return family.key if family else None
 
     @property
     def verified(self) -> bool:
         return self.model == "Alpha Ultimate" and self.descriptor_sha256 == DESCRIPTOR_SHA256
+
+    @property
+    def experimental(self) -> bool:
+        """Layout-validated but not physically tested: FFB needs an explicit opt-in."""
+        return self.ffb.tier == FFB_EXPERIMENTAL
 
     @property
     def trial_allowed(self) -> bool:
@@ -56,6 +79,9 @@ class WheelProfile:
             "output_matches": self.output_matches,
             "trial_allowed": self.trial_allowed,
             "eligibility": eligibility,
+            "family": self.family_key,
+            "ffb_tier": self.ffb.tier,
+            "ffb_reason": self.ffb.reason,
         }
 
 
@@ -271,6 +297,14 @@ def _raw_path(hid: Path) -> Path | None:
     return None
 
 
+def _serial(usb_path: Path) -> str | None:
+    try:
+        serial = _read_attribute(usb_path / "serial")
+    except (OSError, UnicodeError):
+        return None
+    return serial if re.fullmatch(r"[0-9A-Za-z._-]{1,64}", serial) else None
+
+
 def _read_profile(event_path: Path | None) -> WheelProfile:
     wheels = _usb_candidates()
     if event_path is None and len(wheels) != 1:
@@ -317,6 +351,7 @@ def _read_profile(event_path: Path | None) -> WheelProfile:
         descriptor_sha256=sha256(descriptor).hexdigest() if descriptor else None,
         usb_revision=revision if USB_REVISION.fullmatch(revision) else None,
         output_matches=output_layout_matches(descriptor),
+        usb_serial=_serial(usb_path),
     )
 
 

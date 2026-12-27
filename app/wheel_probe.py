@@ -17,13 +17,25 @@ from select import POLLIN, poll
 
 from evdev import AbsInfo, UInput, _input, ecodes as e, events
 
+import alpha_profile
+from app_dirs import PrivateLogHandler, private_state_dir, state_dir
 from alpha_profile import canonical_model, select_wheel
+import hotplug
 from bridge_state import ForceMode, VIRTUAL_NAME, reserve_bridge, reserve_wheel_access
+from device_consent import set_experimental_ffb
+from device_registry import BASES_BY_KEY, scan_usb
 from local_gain import local_gain_enabled
-from motor import BENCH_LEVELS, LIMIT, PULSE_MS, HidOutput, Motor, WRITE_SECONDS, bench_pulse
+from motor import BENCH_LEVELS, LIMIT, PULSE_MS, HidOutput, LogLimiter, Motor, WRITE_SECONDS, bench_pulse
 
 
-EFFECTS = [e.FF_CONSTANT, e.FF_DAMPER, e.FF_SPRING, e.FF_GAIN, e.FF_AUTOCENTER]
+def ff_capabilities(sine=False):
+    """Force-feedback codes the virtual wheel advertises; ff-core rejects anything else."""
+    periodic = [e.FF_PERIODIC, e.FF_SINE] if sine else []
+    return [e.FF_CONSTANT, e.FF_DAMPER, e.FF_SPRING, e.FF_FRICTION, e.FF_INERTIA, *periodic,
+            e.FF_GAIN, e.FF_AUTOCENTER]
+
+
+EFFECTS = ff_capabilities()
 INPUT_TYPES = (e.EV_ABS, e.EV_KEY)
 GLOBAL_EFFECTS = {e.FF_GAIN: "FF_GAIN", e.FF_AUTOCENTER: "FF_AUTOCENTER"}
 
@@ -85,11 +97,33 @@ def compatibility_report(event_path):
     try:
         profile = select_wheel(event_path)
     except (OSError, ValueError):
-        print(json.dumps({"error": "Could not identify a single original SIMAGIC Alpha-series "
-                                   "wheelbase. Check normal USB mode and device read access."}))
+        report = {"error": "Could not identify a single original SIMAGIC Alpha-series "
+                           "wheelbase. Check normal USB mode and device read access."}
+        # Name EVO-series, rim-only or unrecognized SIMAGIC devices read-only.
+        recognized = [device.public() for device in scan_usb()
+                      if device.kind != "base" or device.family_key is None
+                      or BASES_BY_KEY[device.family_key].protocol != "alpha"]
+        if recognized:
+            report["recognized"] = recognized
+        print(json.dumps(report, sort_keys=True))
         return 1
     print(json.dumps(profile.diagnostics(), sort_keys=True))
     return 0
+
+
+def experimental_ffb_choice(event_path, enabled):
+    profile = select_wheel(event_path)
+    report = profile.diagnostics()
+    if enabled and report["ffb_tier"] != "experimental":
+        raise ValueError(f"{profile.model}: experimental force feedback does not apply. {report['ffb_reason']}")
+    set_experimental_ffb(report, enabled)
+    state = "allowed" if enabled else "disabled"
+    print(f"Experimental force feedback {state} for this {profile.model} descriptor.")
+    return 0
+
+
+# A game can retry a rejected upload without limit; keep the log bounded.
+REJECTED_LOG = LogLimiter()
 
 
 def log_feedback(target, event, uploaded, motor):
@@ -97,11 +131,16 @@ def log_feedback(target, event, uploaded, motor):
         request = target.begin_upload(event.value)
         effect = request.effect
         effect_type = e.FF.get(effect.type, str(effect.type))
-        request.retval = 0
+        accepted = motor is None or motor.upload(effect)
+        request.retval = 0 if accepted else -errno.EINVAL
         target.end_upload(request)
+        if not accepted:
+            skipped = REJECTED_LOG.allow(str(effect_type))
+            if skipped is not None:
+                logging.info("FF_UPLOAD rejected effect=%s id=%d suppressed=%d", effect_type, effect.id, skipped)
+            return
         uploaded[effect.id] = effect_type
         if motor is not None:
-            motor.upload(effect)
             return
         if effect.type == e.FF_CONSTANT:
             logging.info("FF_UPLOAD effect=%s id=%d level=%d direction=%d length_ms=%d",
@@ -132,7 +171,19 @@ def log_feedback(target, event, uploaded, motor):
                          uploaded.get(event.code, "unknown"), event.code, event.value)
 
 
-def relay(source, virtual, caps, timeout, motor=None, *, on_ready, lifetime_fd=None):
+def release_buttons(target, capabilities):
+    """Release every virtual button so a vanished wheel leaves none held."""
+    for button in capabilities[e.EV_KEY]:
+        target.write(e.EV_KEY, button, 0)
+    target.syn()
+
+
+def relay(source, virtual, caps, timeout, motor=None, *, on_ready, lifetime_fd=None, reconnector=None):
+    """Relay input and effects until the timeout or the supervisor ends the session.
+
+    With a reconnector, a wheel disconnect detaches the motor and input source
+    and keeps the virtual wheel open until the verified wheel returns.
+    """
     uploaded = {}
     deadline = time.monotonic() + timeout if timeout else None
     dropped = False
@@ -160,25 +211,56 @@ def relay(source, virtual, caps, timeout, motor=None, *, on_ready, lifetime_fd=N
         if source is not None:
             selector.register(source.fd, selectors.EVENT_READ, source)
             source.copy_state(virtual, caps)
+
+        def detach(error):
+            nonlocal source, dropped
+            if reconnector is None or source is None or not hotplug.is_disconnect(error):
+                raise error
+            # Stop torque first; everything else can wait.
+            if motor is not None:
+                motor.detach()
+            selector.unregister(source.fd)
+            safety.unregister(source.fd)
+            try:
+                source.close()
+            except OSError:
+                pass
+            source = None
+            dropped = False
+            release_buttons(virtual, caps)
+            reconnector.disconnect(error.strerror or str(error))
+
         on_ready()
         while True:
             wait = None if deadline is None else deadline - time.monotonic()
             if wait is not None and wait <= 0:
                 return
-            if motor is not None and (wait is None or wait > WRITE_SECONDS):
+            if motor is not None and source is not None and (wait is None or wait > WRITE_SECONDS):
                 wait = WRITE_SECONDS
+            if source is None and reconnector is not None:
+                wait = reconnector.wait() if wait is None else min(wait, reconnector.wait())
             available = selector.select(wait)
             if any(key.data is None for key, _ in available):
                 # Only the supervisor owns the other end of this pipe.
                 return
             for key, _ in available:
+                if key.data is not virtual and key.data is not source:
+                    continue  # The source detached earlier in this batch.
                 try:
                     batch = list(key.data.read())
                 except BlockingIOError:
                     continue
+                except OSError as error:
+                    if key.data is virtual:
+                        raise
+                    detach(error)
+                    continue
                 for event in batch:
                     if key.data is virtual:
-                        log_feedback(virtual, event, uploaded, motor)
+                        try:
+                            log_feedback(virtual, event, uploaded, motor)
+                        except OSError as error:
+                            detach(error)
                     elif event.type == e.EV_SYN and event.code == e.SYN_DROPPED:
                         dropped = True
                     elif event.type == e.EV_SYN and event.code == e.SYN_REPORT:
@@ -189,8 +271,51 @@ def relay(source, virtual, caps, timeout, motor=None, *, on_ready, lifetime_fd=N
                             virtual.syn()
                     elif not dropped and event.type in INPUT_TYPES:
                         virtual.write_event(event)
-            if motor is not None:
-                motor.pump(check_active=check_active)
+            if source is None and reconnector is not None:
+                check_active()
+                returned = reconnector.poll()
+                if returned is not None:
+                    source = returned
+                    selector.register(source.fd, selectors.EVENT_READ, source)
+                    safety.register(source.fd, 0)
+                    try:
+                        source.copy_state(virtual, caps)
+                    except OSError as error:
+                        detach(error)
+            if motor is not None and source is not None:
+                try:
+                    motor.pump(check_active=check_active)
+                except OSError as error:
+                    detach(error)
+
+
+def connected_wheels():
+    """Return the USB connection keys of the supported wheels present now."""
+    return {(str(path), inode) for path, (_, inode) in alpha_profile._usb_candidates().items()}
+
+
+def reattach_wheel(identity, *, grab, motor=None, output_options=None, on_attached=None):
+    """Open a returning wheel, verify it is the original one and resume output."""
+    profile = select_wheel()
+    source = WheelSource(profile.event_path)
+    try:
+        if os.fstat(source.fd).st_rdev != profile.event_path.stat().st_rdev:
+            raise ValueError("The steering device changed during reconnect")
+        current = hotplug.WheelIdentity.read(profile, source, source.capabilities())
+        identity.require_same(current)
+        source.model = identity.model
+        if grab:
+            source.grab()
+        if motor is not None:
+            expected_usb = str(profile.usb_path), profile.usb_inode
+            # HidOutput re-checks the output eligibility for this force mode.
+            motor.attach(HidOutput(profile.event_path, expected_usb=expected_usb, **(output_options or {})))
+    except BaseException:
+        source.close()
+        raise
+    if on_attached is not None:
+        on_attached(profile)
+    return source
 
 
 def steering_position(source):
@@ -268,7 +393,23 @@ def run_gain_bench(source, motor, level):
                  zero_motion, full_motion)
 
 
-def main():
+def resolve_firmware_extras(args, profile):
+    """Sine and teardown reports are verified on the Alpha Ultimate only.
+
+    They default on for verified wheelbases (and the synthetic wheel, which has
+    no motor) and off for experimental-tier ones, unless set explicitly.
+    """
+    verified = profile is None or profile.verified
+    if not verified and None in (args.sine_effects, args.teardown_commands):
+        logging.info("Sine effects and teardown reports default off for the experimental-tier %s; "
+                     "--sine-effects and --teardown-commands enable them.", profile.model)
+    if args.sine_effects is None:
+        args.sine_effects = verified
+    if args.teardown_commands is None:
+        args.teardown_commands = verified
+
+
+def build_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     options = parser.add_mutually_exclusive_group()
     options.add_argument("--device", type=Path, help="Physical SIMAGIC Alpha-series event device")
@@ -279,6 +420,8 @@ def main():
     output.add_argument("--live", action="store_true", help="Enable supervised low-force motor output")
     output.add_argument("--compatibility-report", action="store_true",
                         help="Report detected Alpha wheel compatibility without sending torque")
+    output.add_argument("--experimental-ffb", choices=("on", "off"),
+                        help="Allow or disable experimental force feedback for this untested Alpha model")
     force_mode = parser.add_mutually_exclusive_group()
     force_mode.add_argument("--steering-only", action="store_true",
                             help="In live mode, allow more steering force and suppress physical damping")
@@ -290,21 +433,46 @@ def main():
                             help="Use the saved gain setting for the connected compatible Alpha wheel")
     parser.add_argument("--trial", action="store_true",
                         help="Limit firmware gain to 20%% for a DKMS live trial")
+    sine = parser.add_mutually_exclusive_group()
+    sine.add_argument("--sine-effects", dest="sine_effects", action="store_true", default=None,
+                      help="Advertise and relay FF_PERIODIC sine effects on an experimental-tier wheelbase")
+    sine.add_argument("--no-sine-effects", dest="sine_effects", action="store_false",
+                      help="Do not advertise or relay FF_PERIODIC sine effects "
+                           "(on by default only for wheelbases verified like the Alpha Ultimate)")
+    teardown = parser.add_mutually_exclusive_group()
+    teardown.add_argument("--teardown-commands", dest="teardown_commands", action="store_true", default=None,
+                          help="Send the firmware stop-all and effect release on an experimental-tier wheelbase")
+    teardown.add_argument("--no-teardown-commands", dest="teardown_commands", action="store_false",
+                          help="Do not send the firmware stop-all and effect release on arm and exit "
+                               "(on by default only for wheelbases verified like the Alpha Ultimate)")
     parser.add_argument("--bench-level", type=int, choices=BENCH_LEVELS,
                         help="Single-pulse diagnostic level in device units (default 150)")
     parser.add_argument("--grab", action="store_true",
                         help="Temporarily route physical evdev input only to the probe")
     parser.add_argument("--log-file", type=Path, help="Append a copy of terminal logs to this file")
     parser.add_argument("--timeout", type=int, default=600, help="Lifetime in seconds (default 600)")
+    parser.add_argument("--reconnect-timeout", type=int, default=hotplug.DEFAULT_RECONNECT_SECONDS,
+                        help="Seconds to keep the virtual wheel and wait for the same physical wheel "
+                             "after a disconnect; 0 ends the session instead (default %(default)s)")
     parser.add_argument("--ready-fd", type=int, help=argparse.SUPPRESS)
     parser.add_argument("--lifetime-fd", type=int, help=argparse.SUPPRESS)
     parser.add_argument("--gui-session", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--native-identity", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--expected-usb", nargs=2, help=argparse.SUPPRESS)
+    return parser
+
+
+def main():
+    parser = build_parser()
     args = parser.parse_args()
     managed = args.ready_fd is not None or args.lifetime_fd is not None
     if args.compatibility_report:
         return compatibility_report(args.device)
+    if args.experimental_ffb is not None:
+        try:
+            return experimental_ffb_choice(args.device, args.experimental_ffb == "on")
+        except (OSError, ValueError) as error:
+            parser.exit(1, f"{error}\n")
     expected_usb = None
     if args.expected_usb is not None:
         try:
@@ -344,6 +512,8 @@ def main():
             parser.error(str(error))
         if args.bench or args.position:
             parser.error("A managed launch requires a virtual wheel mode")
+    if args.reconnect_timeout < 0:
+        parser.error("--reconnect-timeout must not be negative")
     if args.bench_level is not None and not args.bench:
         parser.error("--bench-level requires --bench")
     if args.steering_only and not args.live:
@@ -362,7 +532,9 @@ def main():
     handlers = [logging.StreamHandler()]
     if args.log_file is not None:
         try:
-            handlers.insert(0, logging.FileHandler(args.log_file))
+            if args.log_file.parent.resolve() == state_dir().resolve():
+                private_state_dir()
+            handlers.insert(0, PrivateLogHandler(args.log_file))
         except OSError as error:
             parser.error(str(error))
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", handlers=handlers)
@@ -371,6 +543,7 @@ def main():
         raise KeyboardInterrupt
 
     signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGHUP, stop)
     try:
         with ExitStack() as stack:
             source = None
@@ -378,6 +551,7 @@ def main():
             physical_usb = None
             alpha_trial = args.alpha_trial
             motor = None
+            output_options = None
             force_mode = ForceMode.BALANCED
             ready = None
             publish = stack.enter_context(reserve_bridge()) if args.live and args.grab else None
@@ -392,13 +566,15 @@ def main():
                 if supervisor.poll(0):
                     raise KeyboardInterrupt
             if args.synthetic:
+                resolve_firmware_extras(args, None)
                 caps = {
                     e.EV_ABS: [(e.ABS_X, AbsInfo(0, -32768, 32767, 0, 0, 0))],
                     e.EV_KEY: [e.BTN_TRIGGER, e.BTN_THUMB],
-                    e.EV_FF: EFFECTS,
+                    e.EV_FF: ff_capabilities(args.sine_effects),
                 }
             else:
                 profile = select_wheel(args.device)
+                resolve_firmware_extras(args, profile)
                 path = profile.event_path
                 physical_usb = str(profile.usb_path), profile.usb_inode
                 if expected_usb is not None and expected_usb != physical_usb:
@@ -408,6 +584,7 @@ def main():
                 if os.fstat(source.fd).st_rdev != path.stat().st_rdev:
                     raise ValueError("The selected steering device changed before bridge startup")
                 caps = source.capabilities()
+                identity = hotplug.WheelIdentity.read(profile, source, caps)
             if args.position:
                 show_position(source, args.timeout)
                 return 0
@@ -420,8 +597,9 @@ def main():
                 alpha_trial = alpha_trial or (args.alpha_local and not local_gain)
                 if lifetime_fd is not None and supervisor.poll(0):
                     raise KeyboardInterrupt
-                physical = HidOutput(path, expected_usb=physical_usb, alpha_trial=alpha_trial,
-                                     local_gain=local_gain, native=args.dkms_force and args.live)
+                output_options = dict(alpha_trial=alpha_trial, local_gain=local_gain,
+                                      native=args.dkms_force and args.live)
+                physical = HidOutput(path, expected_usb=physical_usb, **output_options)
                 try:
                     if args.dkms_force:
                         logging.info("Configured SimPro force strength: %d%%", physical.base_strength())
@@ -430,7 +608,8 @@ def main():
                     raise
                 motor = Motor(physical, steering_only=args.steering_only,
                               native=args.dkms_force or local_gain, trial=args.trial,
-                              alpha_trial=alpha_trial)
+                              alpha_trial=alpha_trial, sine=args.sine_effects,
+                              teardown=args.teardown_commands)
                 stack.callback(motor.close)
                 motor.prepare()
                 if args.bench:
@@ -442,7 +621,11 @@ def main():
                     return 0
                 logging.info("Live motor output enabled.%s",
                              "" if args.gui_session else " Ctrl+C sends STOP.")
-                caps[e.EV_FF] = [e.FF_CONSTANT, e.FF_DAMPER, e.FF_GAIN, e.FF_AUTOCENTER]
+                caps[e.EV_FF] = ff_capabilities(args.sine_effects)
+                if args.sine_effects:
+                    logging.info("Sine effects enabled.")
+                if args.teardown_commands:
+                    logging.info("Firmware teardown reports enabled.")
                 if args.steering_only:
                     force_mode = ForceMode.STEERING_ONLY
                     logging.info("Steering-only diagnostic enabled; physical damper output disabled.")
@@ -456,25 +639,44 @@ def main():
                 elif alpha_trial:
                     force_mode = ForceMode.ALPHA_TRIAL
                     logging.info("Alpha compatibility trial uses bounded output at the wheel's current gain.")
-            identity = source.native_identity() if args.native_identity else dict(name=VIRTUAL_NAME)
-            virtual = stack.enter_context(UInput(caps, max_effects=32, **identity))
+            virtual_identity = source.native_identity() if args.native_identity else dict(name=VIRTUAL_NAME)
+            virtual = stack.enter_context(UInput(caps, max_effects=32, **virtual_identity))
             if not virtual.device:
                 raise OSError("Cannot open the new virtual wheel")
 
-            def announce_ready():
+            def publish_status():
                 if publish is not None:
                     publish(virtual.device.path, managed, gui_session=args.gui_session,
                             native_identity=args.native_identity, physical_usb=physical_usb,
                             physical_model=profile.model, force_mode=force_mode)
-                logging.info("READY name=%s device=%s mode=%s grab=%s", identity["name"],
+
+            def announce_ready():
+                publish_status()
+                logging.info("READY name=%s device=%s mode=%s grab=%s", virtual_identity["name"],
                              virtual.device.path,
                              "synthetic" if source is None else "physical-read-only", args.grab)
                 if ready is not None:
                     ready.write(b"READY\n")
                     ready.close()
 
-            relay(source, virtual, caps, args.timeout, motor,
-                  on_ready=announce_ready, lifetime_fd=lifetime_fd)
+            def reattached(new_profile):
+                nonlocal physical_usb
+                # Steam reuse checks the published connection of the wheel.
+                physical_usb = str(new_profile.usb_path), new_profile.usb_inode
+                try:
+                    publish_status()
+                except (OSError, ValueError) as error:
+                    logging.warning("Could not update the bridge status after reconnect: %s", error)
+
+            reconnector = None
+            if source is not None and args.reconnect_timeout:
+                reconnector = hotplug.Reconnector(
+                    lambda: reattach_wheel(identity, grab=args.grab, motor=motor,
+                                           output_options=output_options, on_attached=reattached),
+                    connected_wheels, timeout=args.reconnect_timeout,
+                )
+            relay(source, virtual, caps, args.timeout, motor, on_ready=announce_ready,
+                  lifetime_fd=lifetime_fd, reconnector=reconnector)
     except KeyboardInterrupt:
         pass
     except (OSError, ValueError) as error:

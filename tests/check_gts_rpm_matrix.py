@@ -3,7 +3,7 @@
 from dataclasses import replace
 import unittest
 
-from gts_rpm_matrix import RpmPalette, palette_from_pair, render_matrix
+from gts_rpm_matrix import RpmPalette, decode_matrix, palette_from_pair, recolor_matrix, render_matrix
 
 
 THRESHOLDS = (84, 86, 89, 91, 92, 93, 94, 96, 96)
@@ -137,6 +137,38 @@ class RpmMatrixTest(unittest.TestCase):
         for stages in (THRESHOLDS[:-1], (True, *THRESHOLDS[1:]), (101, *THRESHOLDS[1:])):
             with self.subTest(stages=stages), self.assertRaises(ValueError):
                 render_matrix(PALETTE, stages)
+
+    def test_decoding_shows_only_what_the_matrix_reveals(self):
+        on = decode_matrix(render_matrix(PALETTE, THRESHOLDS))
+        self.assertEqual((on.prefix, on.canonical), (3, True))
+        self.assertEqual(on.widths, (10, 9, 8, 7, 6, 5, 4, None, None))
+        self.assertEqual(on.normal, COLORS[:7] + (None, None))
+        self.assertEqual(on.redline, COLORS)
+        off = decode_matrix(render_matrix(replace(PALETTE, enabled=False), THRESHOLDS))
+        self.assertEqual((off.prefix, off.widths, off.normal), (0, PALETTE.widths, COLORS))
+        self.assertEqual(off.redline, (None,) * 9)
+        irregular = bytearray(render_matrix(PALETTE, THRESHOLDS))
+        irregular[5] = 0x55
+        decoded = decode_matrix(bytes(irregular))
+        self.assertFalse(decoded.canonical)
+        self.assertEqual((decoded.normal[0], decoded.widths[0], decoded.normal[1]), (None, None, 4))
+        effects = bytearray(render_matrix(PALETTE, THRESHOLDS))
+        effects[3:10] = b"\x40" * 7
+        self.assertFalse(decode_matrix(bytes(effects)).canonical)
+        with self.assertRaises(ValueError):
+            decode_matrix(bytes(89))
+
+    def test_recolouring_changes_only_the_colour_nibble(self):
+        matrix = bytearray(render_matrix(PALETTE, THRESHOLDS))
+        matrix[3:10] = b"\x42" * 7          # a non-SimPro effect is kept
+        changed = recolor_matrix(bytes(matrix), (7,) + (None,) * 8, (None,) * 8 + (2,))
+        expected = bytearray(matrix)
+        expected[3:10] = b"\x72" * 7
+        expected[80:83] = b"\x2d" * 3
+        self.assertEqual(changed, bytes(expected))
+        for normal, redline in (((None,) * 7 + (5, None), (None,) * 9), ((10,) + (None,) * 8, (None,) * 9)):
+            with self.subTest(normal=normal), self.assertRaises(ValueError):
+                recolor_matrix(bytes(matrix), normal, redline)
 
 
 if __name__ == "__main__":

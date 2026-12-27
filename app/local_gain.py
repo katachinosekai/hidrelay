@@ -8,8 +8,10 @@ import re
 import stat
 import tempfile
 
+from device_registry import BASES
 
-_MODELS = ("Alpha", "Alpha Mini", "Alpha Ultimate")
+
+_MODELS = tuple(base.name for base in BASES if base.protocol == "alpha")
 _USB_ID = "0483:0522"
 _MARKER = b"enabled-v1\n"
 
@@ -38,7 +40,7 @@ def _directory() -> Path:
     config_home = Path(os.environ.get("XDG_CONFIG_HOME", ""))
     if not config_home.is_absolute():
         config_home = Path.home() / ".config"
-    return config_home / "assetto-corsa-ffb" / "alpha-local-gain"
+    return config_home / "hidrelay" / "alpha-local-gain"
 
 
 def _private(info: os.stat_result) -> bool:

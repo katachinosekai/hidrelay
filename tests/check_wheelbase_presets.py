@@ -16,7 +16,7 @@ class WheelbasePresetTests(unittest.TestCase):
     def setUp(self):
         config = self.enterContext(tempfile.TemporaryDirectory())
         self.enterContext(patch.dict(os.environ, {"XDG_CONFIG_HOME": config}))
-        self.directory = Path(config) / "assetto-corsa-ffb" / "wheelbase-presets"
+        self.directory = Path(config) / "hidrelay" / "wheelbase-presets"
         self.scope = "Alpha Ultimate", "v195"
         self.values = {"max_angle": 900, "ff_strength": -40, "mechanical_damper": 20}
 

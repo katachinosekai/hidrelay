@@ -7,7 +7,13 @@ from pathlib import Path
 import stat
 
 import alpha_profile as alpha
+from setup_admin import outdated_rules
 from wheel_visibility import BUBBLEWRAP
+
+
+OUTDATED_RULE_NOTICE = ("The installed SIMAGIC wheel udev rule is from an earlier HIDRelay version and lets "
+                        "every local account access the wheel's hidraw device. Update it to limit access "
+                        "to the active desktop session.")
 
 
 @dataclass(frozen=True)
@@ -123,4 +129,9 @@ def check_requirements() -> SetupStatus:
         missing.append("bubblewrap")
 
     permissions, notices = _device_requirements(_wheel_access())
+    # A rule from an earlier release still works but is too broad, so offer its update.
+    outdated = outdated_rules()
+    if outdated:
+        permissions = tuple(key for key in ("wheel", "uinput") if key in permissions or key in outdated)
+        notices += (OUTDATED_RULE_NOTICE,)
     return SetupStatus(tuple(missing), permissions, notices)

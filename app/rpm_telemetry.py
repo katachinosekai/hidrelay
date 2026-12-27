@@ -1,4 +1,5 @@
-"""Loopback UDP RPM and driver assist telemetry for Assetto Corsa."""
+"""Loopback UDP RPM and driver assist telemetry for Assetto Corsa, F1, Forza, DiRT Rally 2.0,
+EA WRC and OutGauge (Live for Speed, BeamNG.drive)."""
 
 import configparser
 from contextlib import contextmanager, suppress
@@ -140,6 +141,201 @@ def _ac_samples(stop, port, max_rpm, include_buttons):
                     client.send(_AC_DISMISS)
 
 
+# ---------------------------------------------------------------------------
+# Passive UDP sources. The game sends to 127.0.0.1; we only listen and never
+# reply. Each parser takes one datagram and returns (rpm, redline or None,
+# frozenset of active button labels) or None for anything malformed.
+# ---------------------------------------------------------------------------
+DEFAULT_PORTS = {"f1": 20777, "forza": 5300, "dirt-rally-2": 20777, "ea-wrc": 20777, "outgauge": 4444}
+PASSIVE_SOURCES = frozenset(DEFAULT_PORTS)
+_NO_BUTTONS = frozenset()
+
+
+def _rpm_value(value):
+    return round(value) if value == value and 0 <= value <= MAX_RPM else None
+
+
+def _redline_value(value):
+    return round(value) if value == value and 1 <= value <= MAX_RPM else None
+
+
+class _F1Parser:
+    """Codemasters/EA F1 22-25 UDP.
+
+    Verified layouts (packed, little-endian):
+    - Header: 29 bytes from 2023 (packetFormat u16, gameYear, major, minor,
+      packetVersion, packetId u8, sessionUID u64, sessionTime f32, frameId u32,
+      overallFrameId u32, playerCarIndex u8 at 27, secondary u8). 24 bytes in
+      2021/2022 (no gameYear/overallFrameId; packetId at 5, player at 22).
+      https://github.com/MacManley/f1-23-udp (F1 23 spec tables),
+      https://gist.github.com/nicosingh/a8d7214392db03cea6f5ac296d8bcf1a (F1 24
+      structs), https://docs.rs/cm-telemetry/2.3.1/src/cm_telemetry/f1/f1_2022.rs.html
+    - Packet 6 Car Telemetry: 22 x 60 byte cars, engineRPM u16 at +16, then 3
+      trailing bytes: 1347 bytes (2022), 1352 (2023+; the 2023 size is stated
+      in the F1 23 spec, 2024/2025 use the same struct per the F1 24 gist).
+    - Packet 7 Car Status: maxRPM u16 at +17; 47 byte cars (2022, 1058 bytes)
+      or 55 byte cars (2023+, 1239 bytes).
+    The official EA forum posts (forums.ea.com "F1 24/25 UDP Specification")
+    were not retrievable (HTTP 403), so 2024/2025 sizes are unconfirmed there;
+    mismatched sizes are simply ignored. No in-action ABS/TC flag exists, so no
+    button labels are reported.
+    """
+    _HEADER = struct.Struct("<HBBBBBQfIIBB")      # 2023+
+    _HEADER_2022 = struct.Struct("<HBBBBQfIBB")
+    # packet format -> (header, telemetry size, status size)
+    _SIZES = {2022: (24, 1347, 1058), 2023: (29, 1352, 1239), 2024: (29, 1352, 1239), 2025: (29, 1352, 1239)}
+
+    def __init__(self):
+        self.max_rpm = None
+
+    def __call__(self, packet):
+        if len(packet) < 24:
+            return None
+        fmt = struct.unpack_from("<H", packet)[0]
+        if fmt not in self._SIZES:
+            return None
+        header, telemetry_size, status_size = self._SIZES[fmt]
+        if fmt == 2022:
+            packet_id, player = packet[5], packet[22]
+        else:
+            packet_id, player = packet[6], packet[27]
+        if player >= 22:
+            return None
+        if packet_id == 7 and len(packet) == status_size:
+            entry = (status_size - header) // 22
+            self.max_rpm = _redline_value(struct.unpack_from("<H", packet, header + player * entry + 17)[0])
+            return None
+        if packet_id != 6 or len(packet) != telemetry_size:
+            return None
+        rpm = _rpm_value(struct.unpack_from("<H", packet, header + player * 60 + 16)[0])
+        return None if rpm is None else (rpm, self.max_rpm, _NO_BUTTONS)
+
+
+def _forza(packet):
+    """Forza Data Out ("Sled"/"Dash"), packed little-endian.
+
+    Layout from the Forza Motorsport 7 Data Out feature details and the
+    community struct '<iI27f4i20f5i' (232 bytes, Sled):
+    https://gist.github.com/makvoid/759f7b8027e4b73e26bb979b0b25901f
+    IsRaceOn s32 at 0, TimestampMS u32 at 4, EngineMaxRpm f32 at 8,
+    EngineIdleRpm f32 at 12, CurrentEngineRpm f32 at 16. Dash adds fields to
+    311 bytes (FM7) or 324 (Horizon 4/5, same gist). 331 bytes (Forza
+    Motorsport 2023) is from a user report at
+    https://forums.forza.net/t/data-out-feature-in-forza-motorsport/651333.
+    The official Turn 10 page (support.forza.net Data Out Documentation) was
+    not retrievable (HTTP 403). Only frames with IsRaceOn == 1 are used.
+    """
+    if len(packet) not in (232, 311, 324, 331):
+        return None
+    race_on, _, max_rpm, _, rpm = struct.unpack_from("<iIfff", packet)
+    if race_on != 1:
+        return None
+    rpm = _rpm_value(rpm)
+    return None if rpm is None else (rpm, _redline_value(max_rpm), _NO_BUTTONS)
+
+
+def _dirt_rally_2(packet):
+    """DiRT Rally / DiRT Rally 2.0 "extradata=3" UDP, little-endian floats.
+
+    RPM is float 37 (byte 148), "Speed of Engine [rpm / 10]", and max RPM is
+    float 63 (byte 252), "Maximum rpm / 10", so both are multiplied by 10:
+    https://steamcommunity.com/app/310560/discussions/0/481115363869500839
+    Byte offset 148 for rpms is independently confirmed by the cm-telemetry
+    parser, which also rejects packets under 256 bytes:
+    https://docs.rs/cm-telemetry/2.3.1/src/cm_telemetry/dirt/rally2.rs.html
+    The x10 correction is also recorded in the WRC Telemetry tool changelog
+    (https://www.overtake.gg/downloads/wrc-telemetry-patch.38991/). The max RPM
+    field has only the Steam table as a source. Packets are 256 bytes
+    (64 floats, Steam table) or 264 (66 floats, simapi PR #19).
+    """
+    if len(packet) not in (256, 264):
+        return None
+    rpm, max_rpm = struct.unpack_from("<f", packet, 148)[0], struct.unpack_from("<f", packet, 252)[0]
+    rpm = _rpm_value(rpm * 10)
+    return None if rpm is None else (rpm, _redline_value(max_rpm * 10), _NO_BUTTONS)
+
+
+def _ea_wrc(packet):
+    """EXPERIMENTAL: EA SPORTS WRC custom UDP, community "CustomUpdate" layout.
+
+    The game's packet is whatever channels the user's telemetry JSON lists, and
+    EA's own readme/structure files were not available to verify against. This
+    assumes the channel order and offsets published at
+    https://carlosalmeida4.github.io/posts/udpeasportswrc (session_update:
+    packet_4cc 0, packet_uid 4, ... vehicle_engine_rpm_max 173,
+    vehicle_engine_rpm_idle 177, vehicle_engine_rpm_current 181), with the
+    RPM channels read as float32 (the article does not state wire types).
+    Packets shorter than 185 bytes are rejected; a live check is required.
+    """
+    if not 185 <= len(packet) <= 512:
+        return None
+    max_rpm, _, rpm = struct.unpack_from("<fff", packet, 173)
+    rpm = _rpm_value(rpm)
+    max_rpm = _redline_value(max_rpm)
+    if rpm is None or max_rpm is None or rpm > max_rpm * 1.5:
+        return None
+    return rpm, max_rpm, _NO_BUTTONS
+
+
+# Live for Speed InSim.txt DL_ enum, bit numbers: DL_SHIFT 0, DL_FULLBEAM 1,
+# DL_HANDBRAKE 2, DL_PITSPEED 3, DL_TC 4, ..., DL_ABS 10, DL_SPARE 11
+# (https://lfs.net/programmer/insim; BeamNG sets ABS/TC while active:
+# https://www.beamng.com/goto/post?id=1072649).
+_OUTGAUGE_BUTTONS = ((16, "Traction Control"), (1024, "ABS"))
+
+
+def _outgauge(packet):
+    """OutGauge (Live for Speed, BeamNG.drive): 92 bytes, or 96 with an ID.
+
+    OutGaugePack from InSim.txt (https://lfs.net/programmer/insim): Time u32 0,
+    Car[4] 4, Flags u16 8, Gear u8 10, PLID u8 11, Speed f32 12, RPM f32 16,
+    Turbo 20, EngTemp 24, Fuel 28, OilPressure 32, OilTemp 36, DashLights u32 40,
+    ShowLights u32 44, Throttle 48, Brake 52, Clutch 56, Display1[16] 60,
+    Display2[16] 76, optional ID i32 at 92 (offsets derived from the field order).
+
+    RPM is a float32 at offset 16 and ShowLights a uint32 at offset 44. The
+    packet carries no redline, so the manual limit is the redline source.
+    """
+    if len(packet) not in (92, 96):
+        return None
+    rpm = _rpm_value(struct.unpack_from("<f", packet, 16)[0])
+    if rpm is None:
+        return None
+    lights = struct.unpack_from("<I", packet, 44)[0]
+    return rpm, None, frozenset(label for bit, label in _OUTGAUGE_BUTTONS if lights & bit)
+
+
+def _passive_parser(source):
+    return {"f1": _F1Parser, "forza": lambda: _forza, "dirt-rally-2": lambda: _dirt_rally_2,
+            "ea-wrc": lambda: _ea_wrc, "outgauge": lambda: _outgauge}[source]()
+
+
+def _passive_samples(stop, source, port, max_rpm, include_buttons):
+    parse = _passive_parser(source)
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as server:
+        server.settimeout(_POLL_INTERVAL)
+        server.bind(("127.0.0.1", port))
+        while not stop():
+            try:
+                packet = server.recv(4096)
+            except TimeoutError:
+                yield None
+                continue
+            if stop():
+                break
+            sample = parse(packet)
+            if sample is None:
+                yield None
+                continue
+            rpm, redline, buttons = sample
+            if redline is None:
+                redline = max_rpm
+            if include_buttons:
+                yield rpm, redline, buttons
+            else:
+                yield (rpm, redline) if redline is not None else None
+
+
 def rpm_samples(source, stop, *, max_rpm=None, port=None, include_buttons=False):
     """Yield (current RPM, redline RPM) or None while no usable data arrives.
 
@@ -151,12 +347,14 @@ def rpm_samples(source, stop, *, max_rpm=None, port=None, include_buttons=False)
     if port is not None and (type(port) is not int or not 1 <= port <= 65535):
         raise ValueError("Telemetry UDP port must be an integer from 1 to 65535")
     if max_rpm is not None:
-        if source != "ac":
-            raise ValueError("A manual RPM limit is only supported for Assetto Corsa")
+        if source != "ac" and source not in PASSIVE_SOURCES:
+            raise ValueError("A manual RPM limit is not supported for this source")
         if type(max_rpm) is not int or not 1 <= max_rpm <= MAX_RPM:
             raise ValueError(f"Manual RPM limit must be an integer from 1 to {MAX_RPM}")
     stopped = stop.is_set if hasattr(stop, "is_set") else stop
     if source == "ac":
         yield from _ac_samples(stopped, port or AC_PORT, max_rpm, include_buttons)
+    elif source in PASSIVE_SOURCES:
+        yield from _passive_samples(stopped, source, port or DEFAULT_PORTS[source], max_rpm, include_buttons)
     else:
         raise ValueError(f"Unsupported RPM telemetry source: {source}")

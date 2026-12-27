@@ -24,7 +24,9 @@ PROFILE = WheelProfile(
 RAW_FD, EVENT_FD = 150, 151
 
 
-class WheelbaseSettingsTest(unittest.TestCase):
+class SimulatedSettingsDevice(unittest.TestCase):
+    """Simulated hidraw feature reports shared by the settings checks."""
+
     def setUp(self):
         stack = ExitStack()
         self.addCleanup(stack.close)
@@ -91,6 +93,8 @@ class WheelbaseSettingsTest(unittest.TestCase):
         self.assertLessEqual(lock, maximum)
         return len(data)
 
+
+class WheelbaseSettingsTest(SimulatedSettingsDevice):
     def test_read_opens_read_only_and_decodes_device_firmware(self):
         snapshot = settings.read_settings()
         self.assertEqual((snapshot.model, snapshot.firmware), ("Alpha Ultimate", "v195"))
@@ -108,6 +112,15 @@ class WheelbaseSettingsTest(unittest.TestCase):
         self.assertEqual(self.open.call_args.args[1] & os.O_ACCMODE, os.O_RDONLY)
         self.close.assert_called_once_with(RAW_FD)
         self.assertEqual(self.writes, [])
+
+    def test_model_comes_from_version_word_bands(self):
+        for word, name in ((1, "Alpha Mini"), (5999, "Alpha Mini"), (6195, "Alpha"),
+                           (7001, "Alpha Mini"), (9999, "Alpha Ultimate"), (12001, "Alpha Mini"),
+                           (16001, "Alpha"), (17999, "Alpha Mini"), (18195, "Alpha Ultimate")):
+            self.assertEqual(settings.model_from_version_word(word), name, word)
+        for word in (0, 0xFFFF):
+            self.assertIsNone(settings.model_from_version_word(word))
+        self.assertEqual(settings.read_settings().firmware_model, "Alpha Ultimate")
 
     def test_apply_writes_one_report_preserving_unrelated_fields(self):
         initial = settings.read_settings()
@@ -277,15 +290,20 @@ class WheelbaseSettingsTest(unittest.TestCase):
             settings.apply_settings(snapshot, {"mechanical_damper": 42})
         self.assertEqual(self.writes, [])
 
-    def test_other_model_descriptor_or_output_layout_remains_unsupported(self):
-        for profile in (replace(PROFILE, model="Alpha Mini"),
-                        replace(PROFILE, descriptor_sha256="0" * 64),
-                        replace(PROFILE, output_matches=False)):
-            with self.subTest(profile=profile):
-                self.profile.return_value = profile
-                with self.assertRaisesRegex(ValueError, "require a verified SIMAGIC Alpha Ultimate"):
-                    settings.read_settings()
+    def test_other_output_layout_remains_unsupported(self):
+        self.profile.return_value = replace(PROFILE, output_matches=False)
+        with self.assertRaisesRegex(ValueError, "require a recognized SIMAGIC Alpha-series base"):
+            settings.read_settings()
+        self.profile.return_value = replace(PROFILE, raw_path=None)
+        with self.assertRaisesRegex(ValueError, "require a recognized"):
+            settings.read_settings()
         self.open.assert_not_called()
+
+    def test_firmware_band_must_agree_with_the_usb_model_name(self):
+        self.profile.return_value = replace(PROFILE, model="Alpha Mini")
+        with self.assertRaisesRegex(ValueError, "different model"):
+            settings.read_settings()
+        self.assertEqual(self.writes, [])
 
     def test_invalid_values_and_unchanged_settings_never_write(self):
         snapshot = settings.read_settings()

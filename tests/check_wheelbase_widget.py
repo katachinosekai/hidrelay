@@ -11,9 +11,11 @@ from unittest.mock import Mock, patch
 from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QApplication, QInputDialog, QLabel, QMessageBox
 
+import settings_gate
 import wheelbase_settings
 import wheelbase_presets
 import wheelbase_backups
+from device_registry import CRITICAL_FIELDS, UNTESTED_SAFE_FIELDS
 from wheelbase_widget import FIRMWARE_DOWNLOAD_URL, WheelbaseWidget
 
 
@@ -27,7 +29,8 @@ class WheelbaseWidgetTest(unittest.TestCase):
         self.enterContext(patch.dict("os.environ", {"XDG_CONFIG_HOME": config}))
         values = {key: (minimum + maximum) // 2
                   for key, (_, minimum, maximum, _) in wheelbase_settings.SETTINGS.items()}
-        self.snapshot = SimpleNamespace(model="Alpha Ultimate", firmware="v195", values=values)
+        self.snapshot = SimpleNamespace(model="Alpha Ultimate", firmware="v195", values=values,
+                                    firmware_model="Alpha Ultimate", wheel_channel=60)
         self.read = Mock(return_value=self.snapshot)
         self.apply = Mock()
         patches = patch.multiple(wheelbase_settings, read_settings=self.read, apply_settings=self.apply)
@@ -56,6 +59,18 @@ class WheelbaseWidgetTest(unittest.TestCase):
         self.widget.refresh_button.click()
         self.wait_for(lambda: not self.widget.busy)
 
+    def test_status_panel_shows_firmware_model_and_rf_channel(self):
+        self.refresh()
+        self.assertEqual((self.widget.model.text(), self.widget.firmware.text(),
+                          self.widget.channel.text()), ("Alpha Ultimate", "v195", "60"))
+        self.assertIn("RF channel", [label.text() for label in self.widget.findChildren(QLabel)])
+        self.snapshot.firmware_model = None
+        self.snapshot.wheel_channel = None
+        self.refresh()
+        self.assertEqual((self.widget.model.text(), self.widget.channel.text()), ("unknown", "unknown"))
+        self.assertEqual(self.widget.refresh_button.isEnabled(), True)
+        self.read.assert_called()
+
     def test_setting_descriptions_are_available_on_information_buttons(self):
         self.assertEqual(self.widget.inputs.keys(), wheelbase_settings.SETTINGS.keys())
         for key, field in self.widget.inputs.items():
@@ -65,6 +80,82 @@ class WheelbaseWidgetTest(unittest.TestCase):
                 self.assertTrue(info.accessibleDescription())
                 self.assertIn(info.accessibleDescription(), unescape(info.toolTip()))
                 self.assertTrue(info.isEnabled())
+
+    def untested_snapshot(self, acknowledged):
+        critical = UNTESTED_SAFE_FIELDS & CRITICAL_FIELDS
+        access = settings_gate.SettingsAccess(
+            "alpha_mini", False, UNTESTED_SAFE_FIELDS,
+            UNTESTED_SAFE_FIELDS if acknowledged else frozenset(),
+            () if acknowledged else ((settings_gate.ACK_UNTESTED, UNTESTED_SAFE_FIELDS),),
+            "This Alpha Mini is not physically tested with HIDRelay.",
+            confirm_each=critical if acknowledged else frozenset())
+        values = {key: value for key, value in self.snapshot.values.items() if key in UNTESTED_SAFE_FIELDS}
+        return SimpleNamespace(model="Alpha Mini", firmware="v195", values=values, writable=acknowledged,
+                               writable_fields=access.writable, verified_firmware=False, access=access,
+                               identity=SimpleNamespace(usb_serial="MINI0001"))
+
+    def test_untested_model_hides_unknown_fields_until_the_warning_is_accepted(self):
+        self.read.return_value = self.untested_snapshot(False)
+        self.refresh()
+        self.assertTrue(self.widget.untested_notice.isVisible())
+        self.assertIn("not physically tested", self.widget.untested_notice.text())
+        self.assertFalse(self.widget.unverified_notice.isVisible())
+        for key, field in self.widget.inputs.items():
+            with self.subTest(setting=key):
+                self.assertEqual(field.isVisibleTo(self.widget), key in UNTESTED_SAFE_FIELDS)
+                self.assertFalse(field.isEnabled())
+        self.assertTrue(self.widget.acknowledge_button.isVisible())
+        with (patch("wheelbase_widget.QMessageBox.warning", return_value=QMessageBox.StandardButton.Yes) as warn,
+              patch.object(settings_gate, "acknowledge") as acknowledge):
+            self.read.return_value = self.untested_snapshot(True)
+            self.widget.acknowledge_button.click()
+            self.wait_for(lambda: not self.widget.busy)
+        self.assertIn("not been physically tested", warn.call_args.args[2])
+        acknowledge.assert_called_once_with("alpha_mini", "MINI0001", settings_gate.ACK_UNTESTED)
+        self.assertTrue(self.widget.inputs["game_damper"].isEnabled())
+        self.assertTrue(self.widget.inputs["max_angle"].isEnabled())
+        self.assertFalse(self.widget.acknowledge_button.isVisible())
+        self.read.return_value = self.snapshot
+        self.refresh()
+        self.assertTrue(all(field.isVisibleTo(self.widget) for field in self.widget.inputs.values()))
+
+    def apply_untested(self, key, value, second):
+        self.read.return_value = self.apply.return_value = self.untested_snapshot(True)
+        self.refresh()
+        self.widget.inputs[key].setValue(value)
+        with (patch("wheelbase_widget.QMessageBox.question", return_value=QMessageBox.StandardButton.Apply),
+              patch("wheelbase_widget.QMessageBox.warning", return_value=second) as warn):
+            self.widget.apply_button.click()
+            self.wait_for(lambda: not self.widget.busy)
+        return warn
+
+    def test_feel_change_needs_no_second_confirmation(self):
+        warn = self.apply_untested("game_damper", 7, QMessageBox.StandardButton.No)
+        warn.assert_not_called()
+        self.assertEqual(self.apply.call_args.args[1], {"game_damper": 7})
+        self.assertNotIn("confirm_critical", self.apply.call_args.kwargs)
+
+    def test_critical_change_asks_again_every_time(self):
+        for attempt in range(2):
+            with self.subTest(attempt=attempt):
+                self.apply.reset_mock()
+                warn = self.apply_untested("max_angle", 1080 + attempt * 90, QMessageBox.StandardButton.Yes)
+                self.assertIn("Maximum steering angle", warn.call_args.args[2])
+                self.assertEqual(self.apply.call_args.kwargs, {"confirm_critical": True})
+
+    def test_declined_critical_confirmation_writes_nothing(self):
+        self.apply_untested("ff_strength", -20, QMessageBox.StandardButton.No)
+        self.apply.assert_not_called()
+
+    def test_declined_acknowledgement_changes_nothing(self):
+        self.read.return_value = self.untested_snapshot(False)
+        self.refresh()
+        self.assertFalse(any(field.isEnabled() for field in self.widget.inputs.values()))
+        with (patch("wheelbase_widget.QMessageBox.warning", return_value=QMessageBox.StandardButton.No),
+              patch.object(settings_gate, "acknowledge") as acknowledge):
+            self.widget.acknowledge_button.click()
+        acknowledge.assert_not_called()
+        self.assertEqual(self.read.call_count, 1)
 
     def test_refresh_reads_model_firmware_and_values_without_writing(self):
         self.assertFalse(self.widget.apply_button.isEnabled())

@@ -1,7 +1,7 @@
-# Simagic Bridge
+# HIDRelay
 
-Simagic Bridge lets you use a SIMAGIC Alpha wheelbase with force feedback in
-Linux racing games. It reads steering and button inputs from the physical
+HIDRelay (formerly Simagic Bridge) lets you use a SIMAGIC Alpha wheelbase
+with force feedback in Linux racing games. It reads steering and button inputs from the physical
 wheel, presents them to the game as a virtual wheel, and sends the game's
 force-feedback commands back to the wheelbase.
 
@@ -9,15 +9,16 @@ The bridge uses Linux's built-in input interfaces from userspace. This
 provides a workaround on kernels that restrict locally built drivers,
 including [Nobara's Easy Anti-Cheat (EAC) kernel](https://wiki.nobaraproject.org/en/secureboot#the-eac-kernel).
 
-**[Download for Linux x86-64](https://github.com/katachinosekai/simagic-bridge/releases/latest/download/simagic-bridge-linux-x86_64.tar.gz)**
+**[Download for Linux x86-64](https://github.com/katachinosekai/hidrelay/releases/latest/download/hidrelay-linux-x86_64.tar.gz)**
 · [Setup guide](COMMUNITY.md)
-· [Release notes](https://github.com/katachinosekai/simagic-bridge/releases/latest)
+· [Release notes](https://github.com/katachinosekai/hidrelay/releases/latest)
 
 ## Wheel support
 
 - **Alpha Ultimate** — Force feedback verified on the tested USB layout.
   Wheelbase settings were tested on firmware v195. Lighting was tested on
-  a GTS Leather wheel with an enrolled profile.
+  a GTS Leather wheel; other GTS wheels are checked before every change.
+  GTC, FX Pro and FX rims can edit lighting behind an untested warning.
 - **Alpha and Alpha Mini** — The bridge enables full force feedback when
   the wheel's USB output layout matches.
 
@@ -30,10 +31,10 @@ including [Nobara's Easy Anti-Cheat (EAC) kernel](https://wiki.nobaraproject.org
 
 ## Quick start
 
-1. Connect your wheel, extract the download, and open **Simagic Bridge**.
+1. Connect your wheel, extract the download, and open **HIDRelay**.
    Keep the `app/` folder beside it.
 2. Follow the [setup prompts](COMMUNITY.md#set-up-requirements) and click
-   **Check wheel**. With udev and Polkit, Bridge can set up device access
+   **Check wheel**. With udev and Polkit, HIDRelay can set up device access
    after you approve. Fedora and Nobara can also install missing runtime
    packages from their system repositories.
 3. Choose your options, click **Copy**, and paste the command into the
@@ -44,21 +45,23 @@ including [Nobara's Easy Anti-Cheat (EAC) kernel](https://wiki.nobaraproject.org
 <table>
   <tr>
     <td colspan="2" align="center">
-      <img src="https://katachinosekai.github.io/simagic-bridge/images/bridge-window.png" width="720" alt="Bridge tab with Full force feedback selected and Steam launch options visible"><br>Bridge
+      <img src="https://katachinosekai.github.io/hidrelay/images/bridge-window.png" width="720" alt="Bridge tab with Full force feedback selected and Steam launch options visible"><br>Bridge
     </td>
   </tr>
   <tr>
     <td align="center">
-      <img src="https://katachinosekai.github.io/simagic-bridge/images/wheelbase-settings.png" width="360" alt="Wheelbase Settings tab showing example steering and force feedback settings"><br>Wheelbase Settings<br>Example only<br><a href="docs/wheelbase-profile.md">My wheelbase profile</a>
+      <img src="https://katachinosekai.github.io/hidrelay/images/wheelbase-settings.png" width="360" alt="Wheelbase Settings tab showing example steering and force feedback settings"><br>Wheelbase Settings<br>Example only<br><a href="docs/wheelbase-profile.md">My wheelbase profile</a>
     </td>
     <td align="center">
-      <img src="https://katachinosekai.github.io/simagic-bridge/images/gts-lighting.png" width="360" alt="GTS Lighting tab with the wheel diagram, RPM sliders, and redline colors"><br>GTS Lighting
+      <img src="https://katachinosekai.github.io/hidrelay/images/lighting.png" width="360" alt="Lighting tab with the GTS rim drawing, button colors, RPM light preview and brightness controls"><br>Lighting
     </td>
   </tr>
 </table>
 
+[App preview on GitHub Pages](https://katachinosekai.github.io/hidrelay/)
+
 [Wheelbase settings](COMMUNITY.md#wheelbase-settings)
-· [GTS lighting](COMMUNITY.md#gts-lighting)
+· [Lighting](COMMUNITY.md#lighting)
 · [Development and diagnostics](docs/development.md)
 
 ## System services and changes
@@ -66,6 +69,23 @@ including [Nobara's Easy Anti-Cheat (EAC) kernel](https://wiki.nobaraproject.org
 The bridge runs under your account when you start it from the app or Steam.
 Optional setup uses your existing package manager and device permission
 rules. [How the bridge talks to the wheel and what setup changes](docs/how-it-works.md)
+
+## Trademarks
+
+HIDRelay is not affiliated with or endorsed by SIMAGIC. SIMAGIC is a
+trademark of its owner. Device and product names are used only to describe
+compatibility.
+
+## Coming from Simagic Bridge
+
+HIDRelay is the new name of Simagic Bridge. The 0.2.x updater can't install
+this release: download it, extract it, and run `./install.sh` once. The
+`hidrelay-gui` and `hidrelay-run` launchers replace `simagic-ffb-gui` and
+`simagic-ffb-run`. The old launcher names, including Steam launch options
+that use `simagic-ffb-run`, still work for one more release; switch them to
+`hidrelay-run`. Settings and logs are copied once from the old
+`assetto-corsa-ffb` folders. See
+[Coming from Simagic Bridge](COMMUNITY.md#coming-from-simagic-bridge).
 
 ## AI contribution
 
@@ -97,3 +117,11 @@ tested the bridge on a real SIMAGIC wheel.
   cross-checking the Assetto Corsa UDP telemetry packet layout.
 - [Kunos Simulazioni's Assetto Corsa telemetry specification](https://docs.google.com/document/d/1KfkZiIluXZ6mMhLWfDX1qAGbvhGRC3ZUzjVIt5FQpp4/pub)
   documents the driver-assist flags used for the ABS and traction control LEDs.
+
+## License
+
+HIDRelay is available under the [PolyForm Noncommercial License 1.0.0](LICENSE).
+You may use, modify and share it for any noncommercial purpose, including
+personal use, hobby projects, research, education and nonprofit organizations.
+Commercial use, such as selling HIDRelay or including it in a paid product or
+service, needs permission from the maintainer; open an issue to ask.

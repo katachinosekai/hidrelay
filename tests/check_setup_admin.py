@@ -1,6 +1,7 @@
 """Check setup action boundaries without elevation or system changes."""
 
 from contextlib import redirect_stderr, redirect_stdout
+import hashlib
 import io
 from itertools import chain, repeat
 import os
@@ -25,8 +26,11 @@ class SetupAdminTest(unittest.TestCase):
         self.udevadm = root / "udevadm"
         for program in (self.dnf, self.udevadm):
             program.touch(mode=0o700)
+        self.run_rules = root / "run" / "udev" / "rules.d"
+        self.lib_rules = root / "usr" / "lib" / "udev" / "rules.d"
         self.start_patch(patch.multiple(admin, DNF=self.dnf, UDEVADM=self.udevadm, _UDEVADM_FALLBACKS=(),
-                                       RULES_DIRECTORY=self.rules))
+                                       RULES_DIRECTORY=self.rules,
+                                       EFFECTIVE_RULE_DIRECTORIES=(self.rules, self.run_rules, self.lib_rules)))
         self.os_release = self.start_patch(patch.object(admin.platform, "freedesktop_os_release",
                                                         return_value={"ID": "nobara"}))
         self.child = self.start_patch(patch.object(admin.subprocess, "run"))
@@ -163,6 +167,69 @@ class SetupAdminTest(unittest.TestCase):
         self.assertEqual(self.request("permissions", "wheel"), 0)
         self.assertEqual(wheel.stat().st_ino, original_inode)
         self.assertEqual(self.child.call_count, 2)
+
+    def test_rules_rely_on_the_session_acl_only(self):
+        for name, content in admin.RULES.values():
+            self.assertNotIn("MODE=", content)
+            self.assertNotIn("GROUP=", content)
+        # The exact wheel rule written by 0.2.x through 0.3.0-rc.4 (commit 88d8465).
+        legacy, = admin.OUTDATED_RULES["wheel"]
+        self.assertEqual(hashlib.sha256(legacy.encode("ascii")).hexdigest(),
+                         "315e620fdf4d891744fe09573662638e6c38e4443a8ba885d673fd88810af234")
+        self.assertEqual(legacy.replace(', MODE="0666"', ""), admin.RULES["wheel"][1])
+        self.assertEqual(admin.OUTDATED_RULES["uinput"], ())
+
+    def test_exact_outdated_rule_is_replaced_atomically(self):
+        wheel = self.rules / admin.RULES["wheel"][0]
+        wheel.write_text(admin.OUTDATED_RULES["wheel"][0])
+        wheel.chmod(0o644)
+        self.assertEqual(self.request("permissions", "wheel"), 0)
+        self.assertEqual(wheel.read_text(), admin.RULES["wheel"][1])
+        self.assertEqual(stat.S_IMODE(wheel.stat().st_mode), 0o644)
+        self.assertEqual([path.name for path in self.rules.iterdir()], [wheel.name])
+        self.assertIn("Replaced the outdated rule", self.stdout.getvalue())
+        self.assertEqual(self.child.call_args.args[0], [str(self.udevadm), "control", "--reload-rules"])
+        original_inode = wheel.stat().st_ino
+        self.assertEqual(self.request("permissions", "wheel"), 0)
+        self.assertEqual(wheel.stat().st_ino, original_inode)
+
+    def test_outdated_rule_variants_and_unsafe_files_are_not_replaced(self):
+        wheel = self.rules / admin.RULES["wheel"][0]
+        legacy = admin.OUTDATED_RULES["wheel"][0]
+        for content, mode in ((legacy + "# local edit\n", 0o644), (legacy.replace("0666", "0664"), 0o644),
+                              (legacy, 0o666), (admin.RULES["wheel"][1] + "\n", 0o644)):
+            with self.subTest(content=content[-20:], mode=mode):
+                wheel.write_text(content)
+                wheel.chmod(mode)
+                self.assertEqual(self.request("permissions", "wheel"), 1)
+                self.assertEqual(wheel.read_text(), content)
+                self.assertIn("A different rule already exists", self.stderr.getvalue())
+        self.child.assert_not_called()
+        # The uinput rule never had an outdated form, so the old wheel text is foreign there.
+        wheel.unlink()
+        uinput = self.rules / admin.RULES["uinput"][0]
+        uinput.write_text(legacy)
+        self.assertEqual(self.request("permissions", "uinput"), 1)
+        self.assertEqual(uinput.read_text(), legacy)
+
+    def test_outdated_rules_reads_only_the_effective_rule(self):
+        name = admin.RULES["wheel"][0]
+        legacy = admin.OUTDATED_RULES["wheel"][0]
+        self.assertEqual(admin.outdated_rules(), ())
+        self.lib_rules.mkdir(parents=True)
+        (self.lib_rules / name).write_text(legacy)
+        self.assertEqual(admin.outdated_rules(), ("wheel",))
+        # A local rule of the same name overrides the packaged one.
+        (self.rules / name).write_text(admin.RULES["wheel"][1])
+        self.assertEqual(admin.outdated_rules(), ())
+        (self.rules / name).write_text(legacy)
+        self.assertEqual(admin.outdated_rules(), ("wheel",))
+        (self.rules / name).write_text("# Custom policy\n")
+        self.assertEqual(admin.outdated_rules(), ())
+        (self.rules / name).unlink()
+        (self.rules / name).symlink_to(self.lib_rules / name)
+        self.assertEqual(admin.outdated_rules(), ())
+        self.child.assert_not_called()
 
 
 if __name__ == "__main__":

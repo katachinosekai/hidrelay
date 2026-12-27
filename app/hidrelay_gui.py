@@ -1,4 +1,4 @@
-"""Configure and monitor the local SIMAGIC force-feedback bridge."""
+"""HIDRelay: configure and monitor the local SIMAGIC force-feedback bridge."""
 
 import argparse
 import codecs
@@ -12,11 +12,17 @@ from PySide6.QtCore import QProcess, QTimer, Qt
 from PySide6.QtGui import QFontDatabase, QTextCursor
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QFormLayout, QGridLayout, QGroupBox, QHBoxLayout,
-    QLabel, QLineEdit, QPlainTextEdit, QPushButton, QSpinBox, QTabWidget, QVBoxLayout, QWidget,
+    QLabel, QLineEdit, QMessageBox, QPlainTextEdit, QPushButton, QSpinBox, QTabWidget, QVBoxLayout, QWidget,
 )
 
+from app_dirs import APP_NAME, migrate_quietly
 from bridge_state import bridge_lock_held
-from gts_lighting_widget import GtsLightingWidget
+from rim_diagram_widget import RimWidget
+import gts_lighting
+import rim_capture
+import hotplug
+from device_consent import experimental_ffb_enabled, set_experimental_ffb
+from device_registry import BASES, scan_usb
 from setting_help import InfoButton, add_help_row
 from setup_requirements import wheel_connection
 from update_widget import UpdateWidget
@@ -45,11 +51,20 @@ PROTON_OPTIONS = (
     ("Disable NTSync", "PROTON_NO_NTSYNC=1", "Disable the NTSync kernel interface in Proton."),
     ("Disable Xalia", "PROTON_USE_XALIA=0", "Disable Xalia's controller navigation for Windows menus and dialogs."),
 )
+GTS_RPM_AUTOMATIC = "auto"
+GTS_RPM_OFF = "off"
 GTS_RPM_OPTIONS = (
-    ("Off", None),
+    ("Automatic (detect game)", GTS_RPM_AUTOMATIC),
+    ("Off", GTS_RPM_OFF),
     ("Assetto Corsa", "ac"),
+    ("F1 (2022-2025)", "f1"),
+    ("Forza (Data Out)", "forza"),
+    ("DiRT Rally 2.0", "dirt-rally-2"),
+    ("EA SPORTS WRC (experimental)", "ea-wrc"),
+    ("OutGauge (LFS, BeamNG)", "outgauge"),
 )
-COMPATIBILITY_MODELS = ("Alpha", "Alpha Mini", "Alpha Ultimate")
+COMPATIBILITY_MODELS = tuple(base.name for base in BASES if base.protocol == "alpha")
+FFB_TIERS = ("verified", "experimental", "unavailable")
 IDENTIFICATION_ERROR = ("Could not identify a single original SIMAGIC Alpha-series wheelbase. "
                         "Check normal USB mode and device read access.")
 CHECK_TIMEOUT_MS = 5000
@@ -59,8 +74,8 @@ STOP_GRACE_MS = 3000
 
 
 def default_runner(script):
-    adjacent = script.with_name("simagic-ffb-run")
-    installed = Path.home() / ".local/bin/simagic-ffb-run"
+    adjacent = script.with_name("hidrelay-run")
+    installed = Path.home() / ".local/bin/hidrelay-run"
     if installed.is_file() and installed.resolve() == adjacent.resolve():
         return installed
     return adjacent
@@ -77,9 +92,11 @@ def steam_command(runner, wheel, force, *, mangohud, gamemode, obs, proton_optio
         words.append(wheel)
     if force is not None:
         words.append(force)
-    if gts_rpm is not None:
+    if gts_rpm == GTS_RPM_OFF:
+        words.append("--no-gts-rpm")
+    elif gts_rpm not in (None, GTS_RPM_AUTOMATIC):
         words.extend(("--gts-rpm", gts_rpm))
-    if gts_rpm == "ac" and gts_max_rpm:
+    if gts_rpm not in (None, GTS_RPM_OFF) and gts_max_rpm:
         words.extend(("--gts-max-rpm", str(gts_max_rpm)))
     words.append("--")
     if gamemode:
@@ -116,7 +133,71 @@ def public_compatibility_report(report):
         if not isinstance(report.get(key), bool):
             raise ValueError(f"Invalid {key}")
         safe_report[key] = report[key]
+    if "ffb_tier" in report:
+        if report["ffb_tier"] not in FFB_TIERS or not isinstance(report.get("ffb_reason"), str):
+            raise ValueError("Invalid force feedback tier")
+        if report.get("family") is not None and not isinstance(report["family"], str):
+            raise ValueError("Invalid family")
+        safe_report.update(family=report.get("family"), ffb_tier=report["ffb_tier"],
+                           ffb_reason=report["ffb_reason"][:300])
     return safe_report
+
+
+def bridge_log_status(line):
+    """Map a bridge log line to the bridge status it announces, if any."""
+    if line == "READY" or " READY name=" in line or f" {hotplug.RECONNECTED} " in line:
+        return "Ready"
+    if f" {hotplug.DISCONNECTED}: " in line:
+        return "Wheel disconnected. Motor output stopped; waiting for the same wheel…"
+    if f" {hotplug.REJECTED}: " in line:
+        return "Wheel disconnected. A different or unverified wheel was not attached."
+    return None
+
+
+def ffb_tier(report):
+    """Registry tier; older reports infer it from the verified and layout flags."""
+    if "ffb_tier" in report:
+        return report["ffb_tier"]
+    if not report["trial_allowed"]:
+        return "unavailable"
+    return "verified" if report["verified"] else "experimental"
+
+
+def recognized_devices(result):
+    """Validated read-only recognitions that accompany an identification error."""
+    devices = result.get("recognized") if isinstance(result, dict) else None
+    if not isinstance(devices, list):
+        return []
+    safe = []
+    for device in devices[:8]:
+        if (isinstance(device, dict) and device.get("kind") in ("base", "rim", "unknown")
+                and isinstance(device.get("name"), str) and len(device["name"]) <= 80
+                and (device.get("ffb_reason") is None or isinstance(device["ffb_reason"], str))):
+            safe.append({"kind": device["kind"], "name": device["name"],
+                         "ffb_reason": (device.get("ffb_reason") or "")[:300] or None})
+    return safe
+
+
+def recognition_result(devices):
+    """Status label and report for SIMAGIC devices that have no Alpha profile."""
+    bases = [device for device in devices if device["kind"] == "base"]
+    if len(bases) == 1:
+        base = bases[0]
+        return (f"SIMAGIC {base['name']}. Force feedback unavailable.",
+                {"error": base["ffb_reason"] or IDENTIFICATION_ERROR, "recognized": devices})
+    if devices and all(device["kind"] == "unknown" for device in devices):
+        return ("Unrecognized SIMAGIC device. Force feedback unavailable.",
+                {"error": IDENTIFICATION_ERROR, "recognized": devices})
+    return None
+
+
+def scanned_devices():
+    try:
+        return recognized_devices({"recognized": [
+            device.public() for device in scan_usb()
+            if device.kind != "base" or device.family_key is None or device.ffb_reason is not None]})
+    except OSError:
+        return []
 
 
 class BridgeWindow(QWidget):
@@ -152,8 +233,8 @@ class BridgeWindow(QWidget):
         self.check_timer = QTimer(self, singleShot=True)
         self.check_timer.timeout.connect(self.wheel_check.kill)
 
-        self.setWindowTitle("SIMAGIC FFB Bridge")
-        self.resize(640, 620)
+        self.setWindowTitle(APP_NAME)
+        self.resize(900, 760)
         tabs = QTabWidget()
         QVBoxLayout(self).addWidget(tabs)
         bridge_tab = QWidget()
@@ -161,8 +242,14 @@ class BridgeWindow(QWidget):
         layout = QVBoxLayout(bridge_tab)
         self.wheelbase_settings = WheelbaseWidget()
         tabs.addTab(self.wheelbase_settings, "Wheelbase Settings")
-        self.gts_lighting = GtsLightingWidget()
-        tabs.addTab(self.gts_lighting, "GTS Lighting")
+        # One Lighting tab: the mounted rim drawn live, with its lighting controls beside it.
+        self.rim = RimWidget()
+        # One opt-in offer per rim model with a capture-needed part (tier B/C, the FX logo) or unrecognized.
+        self.rim.capture_offers = True
+        # Captures read the profile through the lighting code (read-only, behind the wheel-access lock).
+        rim_capture.set_collector(gts_lighting.collect_capture)
+        self.gts_lighting = self.rim.lighting
+        tabs.addTab(self.rim, "Lighting")
         self.app_updates = UpdateWidget()
         tabs.addTab(self.app_updates, "Updates")
 
@@ -186,6 +273,13 @@ class BridgeWindow(QWidget):
         check_actions.addWidget(self.check_button)
         check_actions.addWidget(self.copy_report_button)
         local_layout.addRow(check_actions)
+        self.experimental_ffb = QCheckBox("Allow e&xperimental force feedback on this wheelbase")
+        self.experimental_ffb.setToolTip(
+            "This model's output layout matches, but HIDRelay has not tested force feedback on it. "
+            "The choice is saved for this exact wheelbase descriptor.")
+        self.experimental_ffb.setVisible(False)
+        self.experimental_ffb.toggled.connect(self.toggle_experimental_ffb)
+        local_layout.addRow(self.experimental_ffb)
 
         self.status = QLabel("Stopped")
         self.status.setAccessibleName("Bridge status")
@@ -236,11 +330,14 @@ class BridgeWindow(QWidget):
         steam_layout.addLayout(launch_options)
 
         self.gts_rpm_game = self.make_combo(GTS_RPM_OPTIONS)
-        rpm_label = QLabel("GTS &RPM lights")
+        rpm_label = QLabel("&RPM lights")
         rpm_label.setBuddy(self.gts_rpm_game)
         self.rpm_help = InfoButton(
-            "GTS RPM lights", "Uses game telemetry to drive the GTS shift LEDs at the wheel's saved thresholds "
-            "and trigger supported button effects.",
+            "RPM lights", "Uses game telemetry to drive the GTS shift LEDs at the wheel's saved thresholds "
+            "and trigger supported button effects. Automatic picks the reader from the game's Steam ID "
+            "(Assetto Corsa, F1 22-25, Forza Motorsport and Horizon 4/5, DiRT Rally 2.0, EA SPORTS WRC, "
+            "BeamNG.drive) and leaves the lights off for other games; choose a game to force it, or Off. "
+            "All but Assetto Corsa need UDP telemetry switched on in the game's own settings.",
         )
         self.gts_max_rpm = QSpinBox()
         self.gts_max_rpm.setRange(0, 30000)
@@ -250,7 +347,7 @@ class BridgeWindow(QWidget):
         self.redline_label.setBuddy(self.gts_max_rpm)
         self.redline_help = InfoButton(
             "Fallback redline", "Sets the RPM that counts as 100% for the shift LEDs "
-            "when the car's redline is unavailable in Assetto Corsa.",
+            "when the car's redline is unavailable from the game's telemetry (always for OutGauge).",
         )
         rpm_options = QHBoxLayout()
         rpm_options.addWidget(rpm_label)
@@ -291,10 +388,14 @@ class BridgeWindow(QWidget):
         self.wheelbase_settings.busy_changed.connect(self.update_actions)
         self.gts_lighting.busy_changed.connect(self.update_actions)
         self.app_updates.busy_changed.connect(self.update_actions)
-        tabs.currentChanged.connect(
-            lambda index: self.gts_lighting.set_tab_active(tabs.widget(index) is self.gts_lighting)
-        )
+        tabs.currentChanged.connect(self.tab_changed)
         self.update_command()
+
+    def tab_changed(self, index):
+        active = self.findChild(QTabWidget).widget(index) is self.rim
+        if active:
+            self.rim.start_monitor()   # read-only; first shown, then kept running for the rim guard
+        self.gts_lighting.set_tab_active(active)
 
     @staticmethod
     def new_decoder():
@@ -313,8 +414,9 @@ class BridgeWindow(QWidget):
         proton_options = [assignment for assignment, option in self.proton_options.items()
                           if option.isChecked()]
         gts_rpm = self.gts_rpm_game.currentData()
-        self.gts_max_rpm.setEnabled(gts_rpm == "ac")
-        self.redline_label.setEnabled(gts_rpm == "ac")
+        rpm_on = gts_rpm != GTS_RPM_OFF
+        self.gts_max_rpm.setEnabled(rpm_on)
+        self.redline_label.setEnabled(rpm_on)
         command = steam_command(self.runner, self.wheel.currentData(), self.force.currentData(),
                                 mangohud=self.mangohud.isChecked(),
                                 gamemode=self.gamemode.isChecked(), obs=self.obs.isChecked(),
@@ -332,8 +434,11 @@ class BridgeWindow(QWidget):
         self.wheelbase_settings.set_available(controls_available and not self.gts_lighting.busy)
         self.gts_lighting.set_available(controls_available and not self.wheelbase_settings.busy)
         idle = controls_available and not self.wheelbase_settings.busy and not self.gts_lighting.busy
-        compatibility_blocked = (self.compatibility_report is not None
-                                 and self.compatibility_report.get("trial_allowed") is not True)
+        report = self.compatibility_report
+        compatibility_blocked = (report is not None
+                                 and (report.get("trial_allowed") is not True
+                                      or (report.get("model") and ffb_tier(report) == "experimental"
+                                          and not self.experimental_ffb.isChecked())))
         connection = self._wheel_observation
         pending = connection is not None and connection != self._checked_connection
         access_blocked = connection is not None and bool(connection.permissions)
@@ -377,7 +482,7 @@ class BridgeWindow(QWidget):
         else:
             self._checked_connection = connection
             message = "No supported SIMAGIC wheel connected."
-            self.show_compatibility_result(message, {"error": message})
+            self.show_compatibility_result(*recognition_result(scanned_devices()) or (message, {"error": message}))
 
     def copy_command(self):
         QApplication.clipboard().setText(self.command.text())
@@ -412,6 +517,8 @@ class BridgeWindow(QWidget):
         self.wheel_status.setText(label)
         self.wheel_status.setToolTip("\n".join(details))
         self.compatibility_report = report
+        if not (report.get("model") and ffb_tier(report) == "experimental"):
+            self.show_experimental_choice(None)
         self.update_actions()
         if self.closing:
             QTimer.singleShot(0, self.close)
@@ -431,7 +538,8 @@ class BridgeWindow(QWidget):
                 raise ValueError("Wheel check did not exit normally")
             result = json.loads(bytes(self.wheel_check.readAllStandardOutput()))
             if isinstance(result, dict) and result.get("error") == IDENTIFICATION_ERROR:
-                self.show_compatibility_result("Wheel could not be identified", {"error": IDENTIFICATION_ERROR})
+                self.show_compatibility_result(*recognition_result(recognized_devices(result))
+                                               or ("Wheel could not be identified", {"error": IDENTIFICATION_ERROR}))
                 return
             report = public_compatibility_report(result)
             if exit_code and report["trial_allowed"]:
@@ -440,15 +548,43 @@ class BridgeWindow(QWidget):
             self.show_compatibility_result("Wheel check failed", {"error": "Wheel check failed"})
             return
         model = report["model"]
+        tier = ffb_tier(report)
         if not report["trial_allowed"] and not report["output_matches"]:
             label = f"{model}. Output layout mismatch. Alpha compatibility unavailable."
-        elif not report["trial_allowed"]:
+        elif not report["trial_allowed"] or tier == "unavailable":
             label = f"{model}. Alpha compatibility unavailable."
-        elif report["verified"]:
+        elif tier == "verified":
             label = f"{model}. Verified compatibility."
         else:
-            label = f"{model}. Compatible output layout. Full force feedback available."
+            label = f"{model}. Experimental: output layout validated, not physically tested."
+        self.show_experimental_choice(report if tier == "experimental" else None)
         self.show_compatibility_result(label, report)
+
+    def show_experimental_choice(self, report):
+        self.experimental_ffb.blockSignals(True)
+        self.experimental_ffb.setChecked(report is not None and experimental_ffb_enabled(report))
+        self.experimental_ffb.blockSignals(False)
+        self.experimental_ffb.setVisible(report is not None)
+
+    def toggle_experimental_ffb(self, checked):
+        report = self.compatibility_report
+        if report is None or ffb_tier(report) != "experimental":
+            self.show_experimental_choice(None)
+            return
+        if checked:
+            answer = QMessageBox.warning(
+                self, "Experimental force feedback",
+                f"Force feedback on the {report['model']} is experimental. Its output layout matches the "
+                "tested Alpha Ultimate, but HIDRelay has not been tested on this model. Keep the base "
+                "power switch within reach. Allow experimental force feedback for this wheelbase?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
+            checked = answer == QMessageBox.StandardButton.Yes
+        try:
+            set_experimental_ffb(report, checked)
+        except (OSError, ValueError):
+            checked = False
+        self.show_experimental_choice(report)
+        self.update_actions()
 
     def copy_compatibility_report(self):
         if self.compatibility_report is not None:
@@ -513,8 +649,12 @@ class BridgeWindow(QWidget):
         if lines:
             lines = [line.removesuffix("\r") for line in lines]
             self.append_log("\n".join(lines))
-            if not self.stopping and any(line == "READY" or " READY name=" in line for line in lines):
-                self.status.setText("Ready")
+            if not self.stopping:
+                status = None
+                for line in lines:
+                    status = bridge_log_status(line) or status
+                if status is not None:
+                    self.status.setText(status)
 
     def bridge_error(self, error):
         self.append_log(self.bridge.errorString())
@@ -551,6 +691,7 @@ class BridgeWindow(QWidget):
         if all(process.state() == QProcess.ProcessState.NotRunning
                for process in (self.bridge, self.wheel_check)):
             self.wheel_monitor.stop()
+            self.rim.stop_monitor()
             super().closeEvent(event)
         else:
             event.ignore()
@@ -574,6 +715,8 @@ def main(argv=None):
     parser.add_argument("--runner", type=absolute_path, default=default_runner(script))
     arguments = parser.parse_args(argv)
     app = QApplication([sys.argv[0]])
+    app.setApplicationName(APP_NAME)
+    app.setDesktopFileName("hidrelay")
     window = BridgeWindow(arguments.probe, arguments.runner)
     window.show()
     window.start_wheel_monitor()
@@ -582,4 +725,5 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
+    migrate_quietly()
     sys.exit(main())

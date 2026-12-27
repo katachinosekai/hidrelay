@@ -1,6 +1,9 @@
 """Exercise GTS lighting controls with a simulated wheel."""
 
 from dataclasses import replace
+import json
+import os
+import tempfile
 from threading import Event, get_ident
 from time import monotonic, sleep
 import unittest
@@ -8,7 +11,7 @@ from unittest.mock import Mock, patch
 
 from PySide6.QtCore import QTimer, Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QMessageBox, QScrollArea, QSpinBox
+from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox, QSpinBox
 
 import gts_lighting
 from gts_lighting_widget import GtsLightingWidget
@@ -55,12 +58,63 @@ class GtsLightingWidgetTest(unittest.TestCase):
             self.assertIn("Upper right (B4)", info.accessibleDescription())
             self.assertTrue(info.isEnabled())
 
-    def test_profile_mismatch_leaves_editing_disabled(self):
-        self.read.side_effect = ValueError("The GTS lighting profile does not match the local enrollment")
+    def test_failed_profile_check_names_the_field_and_offers_a_capture(self):
+        report = bytearray(241)
+        report[0], report[19], report[21] = 0x90, 0x12, 0x14
+        report[51:58] = b"\x50" * 7
+        report[81:171] = b"\x95" * 90
+        report[231] = 101
+        problems = gts_lighting.rl.check_profile(bytes(report), gts_lighting.RIM)
+        self.read.side_effect = gts_lighting.ProfileCheckError(problems, bytes(report), 5)
         self.refresh()
+        self.assertIn("Brightness (byte 231) is 0x65", self.widget.status.text())
         self.assertIn("Editing is disabled", self.widget.status.text())
         self.assertFalse(self.widget.apply_button.isEnabled())
         self.assertFalse(any(marker.isEnabled() for marker in self.widget.wheel_map.markers.values()))
+        self.assertTrue(self.widget.capture_button.isVisible())
+        captured = []
+        self.widget.capture_requested.connect(captured.append)
+        with tempfile.TemporaryDirectory() as directory:
+            target = os.path.join(directory, "capture.json")
+            with patch.object(QFileDialog, "getSaveFileName", return_value=(target, "")):
+                self.widget.capture_button.click()
+            with open(target, encoding="utf-8") as file:
+                saved = json.load(file)
+            self.assertEqual(os.stat(target).st_mode & 0o777, 0o600)
+        self.assertEqual(saved["raw_hex"], bytes(report).hex())
+        self.assertEqual(saved["rim"], "gts")
+        self.assertIn("Brightness (byte 231) is 0x65; expected 0-100",
+                      saved["problems"])
+        self.assertEqual(captured, [saved])
+        self.read.side_effect = None
+        self.refresh()
+        self.assertFalse(self.widget.capture_button.isVisible())
+
+    def test_first_read_of_a_wheel_asks_before_enabling_edits(self):
+        first = replace(self.blue, first_run=True, buttons=None)
+        confirmed = replace(first, first_run=False)
+        self.read.return_value = first
+        with patch.object(gts_lighting, "confirm_wheel", return_value=confirmed) as confirm, \
+                patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.No) as question:
+            self.refresh()
+            confirm.assert_not_called()
+            self.assertNotIn("irmware", question.call_args.args[2])
+            self.assertFalse(self.widget.color.isEnabled())
+            self.assertFalse(self.widget.brightness.isEnabled())
+            self.assertIn("confirm the preview", self.widget.status.text())
+            question.return_value = QMessageBox.StandardButton.Yes
+            self.refresh()
+            confirm.assert_called_once_with(first)
+        self.assertTrue(self.widget.color.isEnabled())
+        self.assertEqual(self.widget.status.text(), "Lighting settings read from the wheel.")
+
+    def test_changes_since_last_seen_are_reported_without_blocking_edits(self):
+        self.read.return_value = replace(self.blue, changed_since_last_seen=("brightness", "RPM colors"))
+        self.refresh()
+        self.assertIn("Changed since HIDRelay last saw this wheel: brightness, RPM colors",
+                      self.widget.status.text())
+        self.widget.brightness.setValue(10)
+        self.assertTrue(self.widget.apply_button.isEnabled())
 
     def test_tab_entry_reads_when_available_and_preserves_draft(self):
         self.widget.set_available(False)
@@ -86,20 +140,23 @@ class GtsLightingWidgetTest(unittest.TestCase):
         self.assertTrue(self.widget.refresh_button.isEnabled())
         self.assertIn("wheel access denied", self.widget.status.text())
 
-    def test_rpm_mismatch_keeps_button_and_brightness_controls_available(self):
-        snapshot = replace(self.blue, rpm_enrollment_mismatch=True)
+    def test_hidden_matrix_colors_and_redline_switch_need_the_full_layout(self):
+        # The live sample: LEDs 8 and 9 only flash, so their normal colours are not in the matrix.
+        snapshot = replace(self.blue, rpm_colors=(4, 4, 4, 3, 3, 3, 1, None, None),
+                           rpm_redline_colors=(4, 4, 4, 3, 3, 3, 1, 1, 1), rpm_redline_enabled=True)
         self.read.return_value = snapshot
         self.refresh()
-        self.assertIn("RPM settings differ from the saved palette", self.widget.status.text())
-        self.assertFalse(self.widget.redline_group.isVisible())
-        self.assertFalse(any(stage.isEnabled() for stage in self.widget.rpm_thresholds))
-        self.assertFalse(any(slider.isEnabled() for slider in self.widget.rpm_sliders))
-        self.assertTrue(self.widget.effect.isEnabled())
-        self.assertTrue(self.widget.brightness.isEnabled())
-        self.widget.rpm_thresholds[0].setValue(80)
-        self.widget.brightness.setValue(10)
+        normal = self.widget.rpm_color_fields["rpm_colors"]
+        redline = self.widget.rpm_color_fields["rpm_redline_colors"]
+        self.assertTrue(self.widget.redline_group.isVisible())
+        self.assertEqual([field.isEnabled() for field in normal], [True] * 7 + [False] * 2)
+        self.assertTrue(all(field.isEnabled() for field in redline))
+        self.assertFalse(self.widget.redline_enabled.isEnabled())
+        self.assertTrue(self.widget.redline_threshold.isEnabled())
+        self.assertTrue(all(stage.isEnabled() for stage in self.widget.rpm_thresholds))
+        redline[7].menu().actions()[4].trigger()
+        self.assertEqual(self.widget._changes(), {"rpm_redline_colors": (4, 4, 4, 3, 3, 3, 1, 5, 1)})
         self.assertTrue(self.widget.apply_button.isEnabled())
-        self.assertEqual(self.widget._changes(), {"brightness": 10})
 
     def test_initial_read_and_confirmed_apply_show_verified_color(self):
         self.read.assert_not_called()
@@ -222,7 +279,8 @@ class GtsLightingWidgetTest(unittest.TestCase):
     def test_rpm_palette_keeps_separate_drafts_for_each_led_and_redline(self):
         greens = (4,) * 9
         reds = (1,) * 9
-        original = replace(self.blue, rpm_colors=greens, rpm_redline_colors=reds, rpm_redline_enabled=True)
+        original = replace(self.blue, rpm_colors=greens, rpm_redline_colors=reds, rpm_redline_enabled=True,
+                           rpm_palette_editable=True)
         self.read.return_value = original
         self.refresh()
         self.assertTrue(self.widget.redline_group.isVisible())
@@ -299,20 +357,6 @@ class GtsLightingWidgetTest(unittest.TestCase):
         self.assertEqual(self.widget._changes(), {"brightness": 25, "rpm_thresholds": (81,) + self.blue.rpm_thresholds[1:]})
         self.assertTrue(self.widget.apply_button.isEnabled())
         self.apply.assert_not_called()
-
-    def test_rpm_editor_fits_the_default_window_width_when_enrolled(self):
-        self.read.return_value = replace(
-            self.blue, rpm_colors=(4,) * 9, rpm_redline_colors=(1,) * 9, rpm_redline_enabled=True,
-        )
-        self.widget.resize(610, 565)
-        self.refresh()
-        self.app.processEvents()
-        scroll = self.widget.findChild(QScrollArea)
-        self.assertEqual(scroll.horizontalScrollBar().maximum(), 0)
-        for swatch, slider, field in zip(self.widget.rpm_color_fields["rpm_colors"],
-                                         self.widget.rpm_sliders, self.widget.rpm_thresholds):
-            self.assertLess(swatch.y(), slider.y())
-            self.assertLess(slider.y(), field.y())
 
     def test_failed_apply_requires_fresh_read_before_editing(self):
         self.refresh()

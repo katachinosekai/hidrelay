@@ -56,7 +56,7 @@ def _directory(*, create: bool = False) -> Path:
     config_home = Path(os.environ.get("XDG_CONFIG_HOME", ""))
     if not config_home.is_absolute():
         config_home = Path.home() / ".config"
-    directory = config_home / "assetto-corsa-ffb" / "wheelbase-presets"
+    directory = config_home / "hidrelay" / "wheelbase-presets"
     if create:
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     info = directory.lstat()

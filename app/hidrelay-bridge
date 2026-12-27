@@ -1,10 +1,12 @@
 #!/usr/bin/env sh
 set -eu
+# Logs and state stay private to the user.
+umask 077
 
 launcher=$(readlink -f -- "$0")
 base_dir=$(dirname -- "$launcher")
 if [ "${1-}" = "--help" ] || [ "${1-}" = "-h" ]; then
-    printf '%s\n' 'Start the Assetto Corsa SIMAGIC bridge. Launch the game separately.' \
+    printf '%s\n' 'HIDRelay: start the Assetto Corsa SIMAGIC bridge. Launch the game separately.' \
         'Default: DKMS-style effect reports and game-controlled firmware gain.' \
         'Use --trial for the temporary 20% firmware gain limit.'
     exec python3 "$base_dir/wheel_probe.py" --help
@@ -19,7 +21,8 @@ case "${1-}" in
         ;;
 esac
 
-state_dir="${XDG_STATE_HOME:-"$HOME/.local/state"}/assetto-corsa-ffb"
-mkdir -p -- "$state_dir"
+python3 "$base_dir/app_dirs.py" --quiet --private-state || :
+state_dir="${XDG_STATE_HOME:-"$HOME/.local/state"}/hidrelay"
+mkdir -p -m 700 -- "$state_dir"
 exec python3 "$base_dir/wheel_probe.py" --live --grab --timeout 1800 \
     --log-file "$state_dir/bridge.log" "$@"

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run a Steam command while the SIMAGIC force-feedback bridge is ready."""
+"""HIDRelay: run a Steam command while the SIMAGIC force-feedback bridge is ready."""
 
 import argparse
 from contextlib import ExitStack, closing, suppress
@@ -14,9 +14,11 @@ from threading import Event, Thread
 import time
 
 from alpha_profile import select_wheel
+from app_dirs import migrate_quietly, open_private_log, private_state_dir, state_dir
+from device_consent import ffb_tier_allowed
 from bridge_state import ForceMode, bridge_lock_held, ready_reusable_bridge
 from local_gain import local_gain_enabled
-from wheel_visibility import hidden_game_command
+from wheel_visibility import hidden_game_command, masking_intact
 
 
 READY = b"READY\n"
@@ -42,14 +44,58 @@ FORCE_MODE_NAMES = {
 }
 
 
+# Steam app IDs whose telemetry reader is known. Each ID was checked against the Steam store
+# (https://store.steampowered.com/app/<id>, appdetails API) on 2026-12-27.
+# Live for Speed is not sold on Steam, so it has no entry; choose OutGauge by hand for it.
+RPM_GAMES = {
+    "244210": ("ac", "Assetto Corsa"),
+    "1692250": ("f1", "F1 22"),
+    "2108330": ("f1", "F1 23"),
+    "2488620": ("f1", "F1 24"),
+    "3059520": ("f1", "F1 25"),
+    "2440510": ("forza", "Forza Motorsport"),
+    "1293830": ("forza", "Forza Horizon 4"),
+    "1551360": ("forza", "Forza Horizon 5"),
+    "690790": ("dirt-rally-2", "DiRT Rally 2.0"),
+    "1849250": ("ea-wrc", "EA SPORTS WRC"),
+    "284160": ("outgauge", "BeamNG.drive"),
+}
+MAX_APP_ID_DIGITS = 10
+RPM_UDP_NOTE = ("Everything except Assetto Corsa needs UDP telemetry switched on in the game's own "
+                "settings: F1 (UDP Telemetry, format 2022-2025, port 20777), Forza (Data Out, port 5300), "
+                "DiRT Rally 2.0 (UDP telemetry, extradata 3, port 20777), EA SPORTS WRC (UDP telemetry, "
+                "port 20777), BeamNG.drive (OutGauge, port 4444).")
+
+
+def steam_app_id(environ):
+    """Return the Steam app ID from SteamAppId (then SteamGameId), or None if absent or malformed."""
+    for name in ("SteamAppId", "SteamGameId"):
+        value = environ.get(name, "").strip()
+        if value.isascii() and value.isdigit() and len(value) <= MAX_APP_ID_DIGITS:
+            return str(int(value))
+        if value:
+            return None
+    return None
+
+
+def detect_rpm_game(environ):
+    """Return (reader, game name, app id) for the running Steam game, or None."""
+    app_id = steam_app_id(environ)
+    entry = RPM_GAMES.get(app_id)
+    return (entry[0], entry[1], app_id) if entry else None
+
+
 def parse_args(argv):
     parser = argparse.ArgumentParser(
         description="Start or reuse the SIMAGIC bridge and run a foreground game command.",
         usage="%(prog)s [--trial] "
               "[--native-identity | --hide-physical | --virtual-identity] "
-              "[--gts-rpm ac [--gts-max-rpm RPM]] "
+              "[--gts-rpm {ac,f1,forza,dirt-rally-2,ea-wrc,outgauge} | --no-gts-rpm] "
+              "[--gts-port PORT] [--gts-max-rpm RPM] "
               "-- COMMAND [ARG ...]",
-        epilog="Without a force option, the game can use an existing bridge's settings.",
+        epilog="Without a force option, the game can use an existing bridge's settings. "
+               "Without --gts-rpm, the game is detected from Steam's SteamAppId and RPM lights stay off "
+               "for unknown games. " + RPM_UDP_NOTE,
     )
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--trial", dest="force_mode", action="store_const", const=ForceMode.DKMS_TRIAL,
@@ -67,10 +113,17 @@ def parse_args(argv):
                        help="Use the legacy virtual identity and hide the physical wheel")
     wheel.add_argument("--virtual-identity", dest="wheel_mode", action="store_const", const="virtual",
                        help="Use the legacy virtual identity and leave the physical wheel visible")
-    parser.add_argument("--gts-rpm", choices=("ac",),
-                        help="Drive the GTS RPM LEDs from Assetto Corsa telemetry")
+    rpm = parser.add_mutually_exclusive_group()
+    rpm.add_argument("--gts-rpm", choices=("ac", "f1", "forza", "dirt-rally-2", "ea-wrc", "outgauge"),
+                     help="Drive the GTS RPM LEDs from this game's telemetry (Assetto Corsa, F1, Forza, "
+                          "DiRT Rally 2.0, EA WRC (experimental), OutGauge); overrides automatic detection")
+    rpm.add_argument("--no-gts-rpm", action="store_true",
+                     help="Turn off automatic game detection; RPM lights stay off")
+    parser.add_argument("--gts-port", type=int, metavar="PORT",
+                        help="Override the telemetry UDP port (defaults: ac 9996, f1/dirt-rally-2/ea-wrc "
+                             "20777, forza 5300, outgauge 4444)")
     parser.add_argument("--gts-max-rpm", type=int, metavar="RPM",
-                        help="Fallback redline for Assetto Corsa (1–30000 RPM)")
+                        help="Fallback redline when the game does not report one (1–30000 RPM)")
     parser.set_defaults(wheel_mode="native")
     options = argv
     command = []
@@ -80,8 +133,10 @@ def parse_args(argv):
     args = parser.parse_args(options)
     if args.force_mode in (ForceMode.ALPHA_TRIAL, ForceMode.ALPHA_LOCAL) and args.wheel_mode == "virtual":
         parser.error("Alpha compatibility mode requires the physical wheel to be hidden")
-    if args.gts_max_rpm is not None and (args.gts_rpm != "ac" or not 1 <= args.gts_max_rpm <= 30000):
-        parser.error("--gts-max-rpm requires --gts-rpm ac and a value between 1 and 30000")
+    if args.gts_max_rpm is not None and (args.no_gts_rpm or not 1 <= args.gts_max_rpm <= 30000):
+        parser.error("--gts-max-rpm needs RPM lights on and a value between 1 and 30000")
+    if args.gts_port is not None and (args.no_gts_rpm or not 1 <= args.gts_port <= 65535):
+        parser.error("--gts-port needs RPM lights on and a value between 1 and 65535")
     if not command:
         parser.error("pass the game command and its arguments after --")
     return args, command
@@ -145,13 +200,13 @@ def wait_for_reusable_bridge(profile, requested, interrupted):
 
 
 def report_runtime_error(log_file, message):
-    print(f"simagic-ffb-run: {message}", file=sys.stderr)
+    print(f"hidrelay-run: {message}", file=sys.stderr)
     try:
-        log_file.parent.mkdir(parents=True, exist_ok=True)
-        with log_file.open("a") as log:
+        private_state_dir()
+        with open_private_log(log_file) as log:
             print(f"{datetime.now().isoformat(sep=' ', timespec='seconds')} {message}", file=log)
     except OSError as error:
-        print(f"simagic-ffb-run: could not write to {log_file}: {error}", file=sys.stderr)
+        print(f"hidrelay-run: could not write to {log_file}: {error}", file=sys.stderr)
 
 
 def report_bridge_loss(log_file, description):
@@ -164,7 +219,7 @@ def drive_rpm_lights(args, profile, stop, log_file):
         from gts_rpm import run_rpm_lights
         from rpm_telemetry import rpm_samples
 
-        samples = rpm_samples(args.gts_rpm, stop, max_rpm=args.gts_max_rpm, include_buttons=True)
+        samples = rpm_samples(args.gts_rpm, stop, max_rpm=args.gts_max_rpm, port=args.gts_port, include_buttons=True)
         with closing(samples):
             run_rpm_lights(profile, samples, stop)
     except (ImportError, OSError, RuntimeError, ValueError) as error:
@@ -172,7 +227,7 @@ def drive_rpm_lights(args, profile, stop, log_file):
 
 
 def start_bridge(files, args, profile, log_file, *, force_mode):
-    log_file.parent.mkdir(parents=True, exist_ok=True)
+    private_state_dir()
     read_fd, write_fd = os.pipe()
     ready_read = files.enter_context(os.fdopen(read_fd, "rb"))
     ready_write = files.enter_context(os.fdopen(write_fd, "wb"))
@@ -210,14 +265,29 @@ def finish(process, name):
                 escalate()
         process.wait(timeout=STOP_TIMEOUT)
     except (OSError, subprocess.TimeoutExpired) as error:
-        print(f"simagic-ffb-run: could not stop {name}: {error}", file=sys.stderr)
+        print(f"hidrelay-run: could not stop {name}: {error}", file=sys.stderr)
 
 
 def main():
+    if Path(sys.argv[0]).name == "simagic-ffb-run":
+        print("simagic-ffb-run is deprecated and will be removed in the next release; "
+              "use hidrelay-run in Steam launch options.", file=sys.stderr)
     args, command = parse_args(sys.argv[1:])
     hide_physical = args.wheel_mode != "virtual"
-    state_home = os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state"
-    log_file = Path(state_home) / "assetto-corsa-ffb" / "steam.log"
+    migrate_quietly()
+    log_file = state_dir() / "steam.log"
+    try:
+        # The game inherits this process's umask, so set modes explicitly instead.
+        private_state_dir(create=False)
+    except OSError as error:
+        print(f"hidrelay-run: could not make {log_file.parent} private: {error}", file=sys.stderr)
+    if args.gts_rpm is None and not args.no_gts_rpm:
+        detected = detect_rpm_game(os.environ)
+        if detected is not None:
+            args.gts_rpm = detected[0]
+            print(f"hidrelay-run: RPM lights: detected {detected[1]} (Steam app {detected[2]})", file=sys.stderr)
+        else:
+            print("hidrelay-run: RPM lights: not detected; set --gts-rpm to choose a game", file=sys.stderr)
     stop_signal = None
 
     def request_stop(signum, _frame):
@@ -243,6 +313,9 @@ def main():
             if not profile.trial_allowed or (args.force_mode is ForceMode.BALANCED and not profile.verified):
                 raise ValueError(f"{profile.model} has no compatible output layout for this mode. "
                                  "Run wheel_probe.py --compatibility-report for details")
+            if not ffb_tier_allowed(profile):
+                raise ValueError(f"{profile.model}: {profile.ffb.reason} Enable experimental force "
+                                 "feedback in HIDRelay for this wheelbase first")
             reusable = matching_bridge(profile, args.force_mode)
             ready = reusable is not None
             if not ready and stop_signal is None:
@@ -264,7 +337,7 @@ def main():
                         ready = reusable is not None
             if ready and stop_signal is None:
                 if reusable is not None:
-                    print(f"simagic-ffb-run: reusing {reusable.owner} bridge ({reusable.device})",
+                    print(f"hidrelay-run: reusing {reusable.owner} bridge ({reusable.device})",
                           file=sys.stderr)
                 if hide_physical:
                     command = hidden_game_command(command, profile)
@@ -274,7 +347,7 @@ def main():
                     game = subprocess.Popen(command, start_new_session=hide_physical)
                 except OSError as error:
                     result = 127 if isinstance(error, FileNotFoundError) else 126
-                    print(f"simagic-ffb-run: could not start game: {error}", file=sys.stderr)
+                    print(f"hidrelay-run: could not start game: {error}", file=sys.stderr)
                 else:
                     if args.gts_rpm is not None and stop_signal is None:
                         worker = Thread(target=drive_rpm_lights, args=(args, profile, rpm_stop, log_file),
@@ -300,11 +373,20 @@ def main():
                                 bridge_lost = True
                                 rpm_stop.set()
                                 report_bridge_loss(log_file, f"reused {reusable.owner} bridge is no longer ready")
+                        if status is None and hide_physical and stop_signal is None and not masking_intact(profile):
+                            # A reconnected wheel has new device nodes that the sandbox does not mask.
+                            report_runtime_error(log_file, "The masked wheel disconnected; ending the game because "
+                                                 "its new device nodes cannot be hidden. Relaunch the game.")
+                            with suppress(ProcessLookupError):
+                                os.killpg(game.pid, signal.SIGTERM)
+                            status = game.wait()
+                            result = 128 - status if status < 0 else status
+                            break
                         if status is not None:
                             result = status if status >= 0 else 128 - status
                             break
         except (OSError, RuntimeError, ValueError) as error:
-            print(f"simagic-ffb-run: {error}. Bridge log: {log_file}", file=sys.stderr)
+            print(f"hidrelay-run: {error}. Bridge log: {log_file}", file=sys.stderr)
         finally:
             if rpm_worker is not None:
                 rpm_stop.set()

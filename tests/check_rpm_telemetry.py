@@ -155,5 +155,147 @@ class TelemetrySocketTest(unittest.TestCase):
             self.assertEqual(self.expect_ac_operation(3), client)
 
 
+def f1_header(fmt, packet_id, player=3):
+    if fmt == 2022:
+        return struct.pack("<HBBBBQfIBB", fmt, 1, 15, 1, packet_id, 1, 0.0, 1, player, 255)
+    return struct.pack("<HBBBBBQfIIBB", fmt, fmt - 2000, 1, 0, 1, packet_id, 1, 0.0, 1, 1, player, 255)
+
+
+def f1_telemetry(fmt=2024, rpm=11000, player=3):
+    header = f1_header(fmt, 6, player)
+    cars = bytearray(22 * 60)
+    struct.pack_into("<H", cars, min(player, 21) * 60 + 16, rpm)
+    return header + bytes(cars) + bytes(3)
+
+
+def f1_status(fmt=2024, max_rpm=13000, player=3):
+    header = f1_header(fmt, 7, player)
+    entry = 47 if fmt == 2022 else 55
+    cars = bytearray(22 * entry)
+    struct.pack_into("<H", cars, player * entry + 17, max_rpm)
+    return header + bytes(cars)
+
+
+def forza_packet(size=311, race_on=1, rpm=7000.0, max_rpm=9000.0):
+    packet = bytearray(size)
+    struct.pack_into("<iIfff", packet, 0, race_on, 1, max_rpm, 900.0, rpm)
+    return bytes(packet)
+
+
+def dirt_packet(rpm=650.0, max_rpm=800.0, size=264):
+    packet = bytearray(size)
+    struct.pack_into("<f", packet, 148, rpm)
+    struct.pack_into("<f", packet, 252, max_rpm)
+    return bytes(packet)
+
+
+def wrc_packet(rpm=6000.0, max_rpm=8500.0, size=237):
+    packet = bytearray(size)
+    struct.pack_into("<fff", packet, 173, max_rpm, 900.0, rpm)
+    return bytes(packet)
+
+
+def outgauge_packet(rpm=5000.0, lights=0, size=92):
+    packet = bytearray(size)
+    struct.pack_into("<f", packet, 16, rpm)
+    struct.pack_into("<I", packet, 44, lights)
+    return bytes(packet)
+
+
+class PassiveParserTest(unittest.TestCase):
+    def test_f1_needs_status_for_redline_and_checks_sizes(self):
+        for fmt in (2022, 2023, 2024, 2025):
+            with self.subTest(fmt=fmt):
+                parse = telemetry._F1Parser()
+                self.assertEqual(parse(f1_telemetry(fmt)), (11000, None, frozenset()))
+                self.assertIsNone(parse(f1_status(fmt)))
+                self.assertEqual(parse(f1_telemetry(fmt, 12000)), (12000, 13000, frozenset()))
+                self.assertIsNone(parse(f1_telemetry(fmt)[:-1]))
+                self.assertIsNone(parse(f1_telemetry(fmt) + b"\0"))
+        parse = telemetry._F1Parser()
+        self.assertIsNone(parse(f1_telemetry(2021)))
+        self.assertIsNone(parse(f1_telemetry(player=22)))
+        self.assertIsNone(parse(b""))
+        self.assertIsNone(parse(f1_header(2024, 2) + bytes(1352 - 29)))
+        self.assertIsNone(parse(f1_telemetry(rpm=65535)))
+
+    def test_forza_sizes_and_race_state(self):
+        for size in (232, 311, 324, 331):
+            self.assertEqual(telemetry._forza(forza_packet(size)), (7000, 9000, frozenset()))
+        for packet in (forza_packet(race_on=0), forza_packet(300), forza_packet(rpm=-1.0),
+                       forza_packet(rpm=float("nan")), forza_packet(max_rpm=0.0)[:231]):
+            result = telemetry._forza(packet)
+            self.assertTrue(result is None or result[1] is None, packet[:20])
+        self.assertIsNone(telemetry._forza(forza_packet(rpm=-1.0)))
+        self.assertIsNone(telemetry._forza(forza_packet(rpm=float("inf"))))
+
+    def test_dirt_rally_2(self):
+        self.assertEqual(telemetry._dirt_rally_2(dirt_packet()), (6500, 8000, frozenset()))
+        self.assertEqual(telemetry._dirt_rally_2(dirt_packet(size=256)), (6500, 8000, frozenset()))
+        for packet in (dirt_packet()[:-12], dirt_packet() + bytes(4), dirt_packet(rpm=float("nan")),
+                       dirt_packet(rpm=-1.0), dirt_packet(rpm=5000.0)):
+            self.assertIsNone(telemetry._dirt_rally_2(packet))
+
+    def test_ea_wrc(self):
+        self.assertEqual(telemetry._ea_wrc(wrc_packet()), (6000, 8500, frozenset()))
+        self.assertEqual(telemetry._ea_wrc(wrc_packet(size=300)), (6000, 8500, frozenset()))
+        for packet in (wrc_packet()[:184], wrc_packet(size=600), wrc_packet(rpm=float("nan")), wrc_packet(rpm=-5.0),
+                       wrc_packet(rpm=20000.0)):
+            self.assertIsNone(telemetry._ea_wrc(packet))
+
+    def test_outgauge_lights_and_sizes(self):
+        self.assertEqual(telemetry._outgauge(outgauge_packet()), (5000, None, frozenset()))
+        self.assertEqual(telemetry._outgauge(outgauge_packet(lights=16 | 1024 | 2, size=96)),
+                         (5000, None, frozenset({"ABS", "Traction Control"})))
+        self.assertEqual(telemetry._outgauge(outgauge_packet(lights=1024))[2], frozenset({"ABS"}))
+        for packet in (outgauge_packet(size=91), outgauge_packet(size=94), outgauge_packet(rpm=float("nan")),
+                       outgauge_packet(rpm=99999.0)):
+            self.assertIsNone(telemetry._outgauge(packet))
+
+
+class PassiveSocketTest(unittest.TestCase):
+    def free_port(self):
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            probe.bind(("127.0.0.1", 0))
+            return probe.getsockname()[1]
+
+    def send(self, port, *packets):
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
+            for packet in packets:
+                sender.sendto(packet, ("127.0.0.1", port))
+
+    def test_outgauge_stream_uses_manual_redline_and_ignores_garbage(self):
+        port, stop = self.free_port(), Event()
+        stream = telemetry.rpm_samples("outgauge", stop, port=port, max_rpm=8000, include_buttons=True)
+        self.addCleanup(stream.close)
+        self.assertIsNone(next(stream))  # bound, idle
+        self.send(port, b"junk", outgauge_packet(4000, 1024))
+        samples = [next(stream) for _ in range(2)]
+        self.assertIn((4000, 8000, frozenset({"ABS"})), samples)
+        stop.set()
+        self.assertEqual(list(stream), [])
+
+    def test_stream_without_redline_yields_nothing_usable(self):
+        port, stop = self.free_port(), Event()
+        stream = telemetry.rpm_samples("outgauge", stop, port=port)
+        self.addCleanup(stream.close)
+        next(stream)
+        self.send(port, outgauge_packet(4000))
+        self.assertIsNone(next(stream))
+        stop.set()
+
+    def test_forza_stream_and_manual_limit_validation(self):
+        port, stop = self.free_port(), Event()
+        stream = telemetry.rpm_samples("forza", stop, port=port)
+        self.addCleanup(stream.close)
+        next(stream)
+        self.send(port, forza_packet())
+        self.assertEqual(next(stream), (7000, 9000))
+        with self.assertRaises(ValueError):
+            list(telemetry.rpm_samples("forza", stop, max_rpm=0))
+        with self.assertRaises(ValueError):
+            list(telemetry.rpm_samples("nope", stop))
+
+
 if __name__ == "__main__":
     unittest.main()

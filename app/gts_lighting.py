@@ -1,32 +1,61 @@
-"""Read and edit the enrolled GTS leather wheel's lighting profile."""
+"""Read and edit a rim's lighting profile (the GTS, and other tier A rims from rim_lighting).
+
+The same path serves every rim with an editable ``rim_lighting`` entry; the rim
+is resolved from the base's rim code. The GTS is physically tested. Every other
+rim also needs the per-serial, per-rim "not physically tested" acknowledgement
+from ``settings_gate`` before any write.
+
+Safety model (no profile fingerprint):
+
+- The rim is identified from the base's rim code, not from the profile bytes.
+- A profile read must pass a structural check (``rim_lighting.check_profile``);
+  otherwise lighting stays read-only and names the failing field.
+- Writes are read-modify-write: only decoded fields change, every other byte
+  (including the undecoded bytes 233, 234 and 235) is copied from a fresh read.
+- The complete raw report is backed up before every write.
+- The readback is compared semantically: decoded bytes exactly, opaque bytes
+  only within the wheel's documented clean-up. A failed readback restores the
+  backup and verifies the restore.
+- The first read of a wheel shows a preview and asks for confirmation. A small
+  per-wheel record (keyed by a hash of the base serial and rim code) then only
+  reports "changed since last seen"; it never blocks a write.
+"""
 
 from dataclasses import dataclass, field, replace
+from datetime import datetime, timezone
 from fcntl import ioctl
 from hashlib import sha256
 from ipaddress import ip_address
 import json
 import os
 from pathlib import Path
-import re
 import stat
 from struct import pack, unpack_from
 from tempfile import NamedTemporaryFile
+from threading import Lock
+from itertools import chain
 from time import sleep
+from uuid import uuid4
 
 from alpha_profile import WheelProfile
 from bridge_state import reserve_wheel_access
-from gts_rpm_matrix import RpmPalette, palette_from_pair, render_matrix
-from wheelbase_backups import save_gts_report_backup
+from rim_detection import RimMismatch, live_state, probe_rim, require_rim
+import rim_lighting as rl
+import settings_gate
+from gts_rpm_matrix import RpmPalette, decode_matrix, recolor_matrix, render_matrix
+from wheelbase_backups import _private_directory, save_gts_report_backup
 from wheelbase_settings import (
     _FIRMWARE_OFFSET, _current_profile, _device, _read_status, _require_same_device, _supports_writes,
 )
+import rim_capture
 
 
+RIM = rl.GTS
 _GET_PROFILE = 0xC0F14807  # HIDIOCGFEATURE(241)
 _SET_PART = 0xC03E4806  # HIDIOCSFEATURE(62)
-_PROFILE_ID = 0x90
+_PROFILE_ID = rl.PROFILE_ID
 _PART_ID = 0x91
-_PROFILE_SIZE = 241
+_PROFILE_SIZE = rl.PROFILE_SIZE
 _PART_PAYLOAD = 60
 _PART_COUNT = 4
 _REPETITIONS = 3
@@ -34,43 +63,43 @@ _PART_INTERVAL = 0.023
 _COLOR_OFFSET = 54
 _COLOR_MASK = 0xF0
 _TRIGGER_MASK = 0x0F
-_NORMAL_TRIGGER = 0x03
-_BRIGHTNESS_OFFSETS = (231, 234)
-_STAGE_THRESHOLDS = slice(41, 50)
-_REDLINE_THRESHOLD = 50
-_V2_PREFIX = "v2 "
+_STAGE_THRESHOLDS = slice(rl.STAGE_THRESHOLDS.start, rl.STAGE_THRESHOLDS.stop)
+_REDLINE_THRESHOLD = rl.REDLINE_THRESHOLD
+_RPM_MATRIX = slice(RIM.matrix_slots.start, RIM.matrix_slots.stop)
 _V3_PREFIX = b"v3 "
 _V4_PREFIX = b"v4 "
-_ENROLLMENT_LIMIT = 4096
-_RPM_MATRIX = slice(81, 171)
-_EFFECTS = {"Static": 0, "ABS": 1, "Traction Control": 2, "Pit Limiter": 3, "DRS": 4, "Flag": 5}
-_COLORS = {
-    "Red": 0x10,
-    "Orange": 0x20,
-    "Yellow": 0x30,
-    "Green": 0x40,
-    "Blue": 0x50,
-    "Cyan": 0x60,
-    "Purple": 0x70,
-    "White": 0x80,
-    "Off": 0x90,
-}
+_JOURNAL_LIMIT = 4096
+_RECORD_LIMIT = 256 * 1024
+_RECORD_VERSION = 1
+_LEGACY_PREFIX = "legacy-enrollment-"
+_EFFECTS = {name: index for index, name in enumerate(rl.EFFECTS)}
+_COLORS = {name: index << 4 for index, name in enumerate(rl.PALETTE, start=1)}
 COLOR_CHOICES = tuple(_COLORS)
 EFFECT_CHOICES = tuple(_EFFECTS)
-# Each SimPro assignment change and revert touched only its own GET byte.
-_BUTTON_OFFSETS = {"B1": 51, "B2": 52, "B3": 53, "B4": _COLOR_OFFSET, "B5": 55, "B6": 56, "B7": 57}
+_BUTTON_OFFSETS = RIM.button_offsets
 BUTTON_CHOICES = tuple(_BUTTON_OFFSETS)
 RPM_STAGE_COUNT = _STAGE_THRESHOLDS.stop - _STAGE_THRESHOLDS.start
 _SIMPRO_PORTS = {4010, 56789}
 _LISTEN_STATE = "0A"
+_FIELD_NAMES = {
+    "buttons": "button lighting", "rpm_thresholds": "RPM thresholds", "rpm_redline": "redline threshold",
+    "rpm_matrix": "RPM colors", "brightness": "brightness",
+}
 
-# These report ranges stayed fixed across the GTS captures with valid fields
-# on the verified Alpha Ultimate v195. The other bytes include editable fields
-# and preset data that varied in the captures. Always take that data from the
-# current wheel report when constructing a write.
-_GTS_LAYOUT_REGIONS = (slice(0, 8), slice(9, 24), slice(25, 27), slice(28, 33),
-                       slice(232, 233), slice(235, 241))
-_GTS_LAYOUT_FINGERPRINT = "fad3c16758cb275951d2f9e7e2404841f6318b44fe0290f2d25eb86fd6af8006"
+
+class ProfileCheckError(ValueError):
+    """The profile failed a structural check. Lighting stays read-only.
+
+    ``capture`` holds the raw profile and decoded fields for a capture export.
+    """
+
+    def __init__(self, problems, report, rim_code=None, rim=RIM):
+        self.problems = tuple(problems)
+        self.capture = rl.capture_profile(report, rim, rim_code=rim_code)
+        shown = "; ".join(str(problem) for problem in self.problems[:3])
+        more = f"; and {len(self.problems) - 3} more" if len(self.problems) > 3 else ""
+        super().__init__(f"{rim.family} lighting is read-only because a profile check failed: {shown}{more}. "
+                         "Save a profile capture to help add support")
 
 
 @dataclass(frozen=True)
@@ -90,12 +119,51 @@ class LightingSnapshot:
     _profile: WheelProfile = field(repr=False)
     _node_identity: tuple[int, int, int] = field(repr=False)
     _report: bytes = field(repr=False)
-    rpm_colors: tuple[int, ...] | None = None
-    rpm_redline_colors: tuple[int, ...] | None = None
+    # Per-LED colours; None marks a colour the matrix does not show.
+    rpm_colors: tuple[int | None, ...] | None = None
+    rpm_redline_colors: tuple[int | None, ...] | None = None
     rpm_redline_enabled: bool | None = None
     buttons: tuple[ButtonLighting, ...] | None = None
-    rpm_enrollment_mismatch: bool = False
-    compatible_preset: bool = False
+    # The redline on/off switch and stage changes that move it need every LED's colours and row length.
+    rpm_palette_editable: bool = False
+    first_run: bool = False
+    changed_since_last_seen: tuple[str, ...] = ()
+    backup: Path | None = field(default=None, compare=False)
+    _wheel_key: str = field(default="", repr=False)
+    _seed: RpmPalette | None = field(default=None, repr=False)
+    rim: rl.RimLighting = field(default=rl.GTS, repr=False)
+
+    @property
+    def button_names(self) -> tuple[str, ...]:
+        return tuple(name for name, _ in self.rim.buttons)
+
+    @property
+    def needs_untested_ack(self) -> bool:
+        """An untested rim whose acknowledgement for this wheelbase serial is still missing."""
+        serial = getattr(self._profile, "usb_serial", None)
+        return not self.rim.tested and not settings_gate.lighting_acknowledged(self.rim.key, serial)
+
+
+def primary_button(rim: rl.RimLighting) -> str | None:
+    """The button the legacy colour/effect fields address: B4 on the GTS, else the first LED."""
+    names = [name for name, _ in rim.buttons]
+    return "B4" if "B4" in names else (names[0] if names else None)
+
+
+def button_label(rim: rl.RimLighting, name: str) -> str:
+    if rim.key == "gts":
+        from gts_wheel_map import button_label as gts_label
+        return gts_label(name)
+    return name
+
+
+def acknowledge_untested(snapshot: "LightingSnapshot") -> None:
+    """Record the "not physically tested" acknowledgement for this rim on this wheelbase serial."""
+    settings_gate.acknowledge_lighting(snapshot.rim.key, getattr(snapshot._profile, "usb_serial", None))
+
+
+def untested_warning(snapshot: "LightingSnapshot") -> str:
+    return settings_gate.lighting_warning_text(snapshot.rim.family, getattr(snapshot._profile, "usb_serial", None))
 
 
 @dataclass(frozen=True)
@@ -107,199 +175,214 @@ class _PaletteState:
         return bytes(self.thresholds + (self.palette.threshold,)) + render_matrix(self.palette, self.thresholds)
 
 
-@dataclass(frozen=True)
-class _PaletteEnrollment:
-    digest: str
-    states: tuple[_PaletteState, ...]
-    all_buttons: bool = False
+# ---- files -------------------------------------------------------------------
 
-    def verify_layout(self, report: bytes, *, allow_compatible_preset: bool = False) -> bool:
-        if self.digest == _palette_signature(report, all_buttons=self.all_buttons):
-            return False
-        if allow_compatible_preset and _matches_gts_preset_layout(report):
-            return True
-        raise ValueError("The GTS lighting profile does not match the local enrollment")
-
-    def find_rpm_state(self, report: bytes) -> _PaletteState | None:
-        settings = _rpm_settings(report)
-        for state in self.states:
-            if state.report_settings() == settings:
-                return state
-        return None
-
-    def match(self, report: bytes, *, allow_compatible_preset: bool = False) -> _PaletteState:
-        self.verify_layout(report, allow_compatible_preset=allow_compatible_preset)
-        state = self.find_rpm_state(report)
-        if state is None:
-            raise ValueError("The GTS lighting profile does not match the local enrollment")
-        return state
-
-
-def enrollment_path() -> Path:
+def _config_root() -> Path:
     config_home = Path(os.environ.get("XDG_CONFIG_HOME", ""))
     if not config_home.is_absolute():
         config_home = Path.home() / ".config"
-    return config_home / "assetto-corsa-ffb" / "gts-lighting.sha256"
+    return config_home / "hidrelay"
 
 
-def profile_signature(report: bytes) -> str:
-    """Fingerprint a legacy enrollment, ignoring only the observed color nibble."""
-    _validate_report_header(report)
-    if report[_COLOR_OFFSET] & _TRIGGER_MASK != _NORMAL_TRIGGER:
-        raise ValueError("Unsupported GTS lighting trigger configuration")
-    normalized = bytearray(report)
-    normalized[_COLOR_OFFSET] &= _TRIGGER_MASK
-    return sha256(normalized).hexdigest()
+def enrollment_path() -> Path:
+    """The legacy fingerprint enrollment. It is only ever moved into the backups."""
+    return _config_root() / "gts-lighting.sha256"
 
 
-def _validate_report_header(report: bytes) -> None:
-    if len(report) != _PROFILE_SIZE or report[0] != _PROFILE_ID:
-        raise ValueError("Unexpected GTS lighting profile report")
+def backup_directory() -> Path:
+    return _config_root() / "gts-lighting-backups"
 
 
-def _matches_gts_preset_layout(report: bytes) -> bool:
-    _validate_report_header(report)
-    fingerprint = sha256(b"".join(report[region] for region in _GTS_LAYOUT_REGIONS)).hexdigest()
-    return fingerprint == _GTS_LAYOUT_FINGERPRINT
+def wheel_records_path() -> Path:
+    return _config_root() / "gts-lighting-wheels.json"
 
 
-def _mask_buttons(report: bytearray, all_buttons: bool) -> None:
-    for offset in _BUTTON_OFFSETS.values() if all_buttons else (_COLOR_OFFSET,):
-        report[offset] = 0
-
-
-def _extended_signature(report: bytes, *, all_buttons: bool = False) -> str:
-    _validate_report_header(report)
-    normalized = bytearray(report)
-    _mask_buttons(normalized, all_buttons)
-    # Keep the stage order and ties in the fingerprint. SimPro has been
-    # observed to rearrange matrix slots when a stage crosses another stage.
-    ranks = _threshold_ranks(report[_STAGE_THRESHOLDS.start:_REDLINE_THRESHOLD + 1])
-    normalized[_STAGE_THRESHOLDS] = bytes(ranks[:-1])
-    for offset in _BRIGHTNESS_OFFSETS:
-        normalized[offset] = 0
-    prefix = _V4_PREFIX.decode("ascii") if all_buttons else _V2_PREFIX
-    return prefix + sha256(normalized).hexdigest()
-
-
-def _rpm_settings(report: bytes) -> bytes:
-    return report[_STAGE_THRESHOLDS.start:_REDLINE_THRESHOLD + 1] + report[_RPM_MATRIX]
-
-
-def _palette_signature(report: bytes, *, all_buttons: bool = False) -> str:
-    _validate_report_header(report)
-    normalized = bytearray(report)
-    _mask_buttons(normalized, all_buttons)
-    normalized[_STAGE_THRESHOLDS] = bytes(_threshold_ranks(report[_STAGE_THRESHOLDS]))
-    normalized[_REDLINE_THRESHOLD] = 0
-    normalized[_RPM_MATRIX] = bytes(_RPM_MATRIX.stop - _RPM_MATRIX.start)
-    for offset in _BRIGHTNESS_OFFSETS:
-        normalized[offset] = 0
-    return sha256(normalized).hexdigest()
-
-
-def _read_palette_enrollment(data: bytes) -> _PaletteEnrollment:
+def _fsync_directory(directory: Path) -> None:
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
     try:
-        if not data.endswith(b"\n"):
-            raise ValueError
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def migrate_legacy_enrollment() -> Path | None:
+    """Move a legacy gts-lighting.sha256 into the backups as legacy-enrollment-*. Never deletes."""
+    path = enrollment_path()
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return None
+    directory = _private_directory(backup_directory(), "GTS lighting backup", create=True)
+    stamp = f"{datetime.now(timezone.utc):%Y%m%dT%H%M%S.%fZ}"
+    target = directory / f"{_LEGACY_PREFIX}{stamp}-{uuid4().hex[:8]}.sha256"
+    os.rename(path, target)
+    _fsync_directory(directory)
+    _fsync_directory(path.parent)
+    return target
+
+
+def _read_private(path: Path, limit: int) -> bytes:
+    fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as file:
+        info = os.fstat(file.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+            raise ValueError(f"{path.name} must be a private regular file")
+        data = file.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError(f"{path.name} is too large")
+    return data
+
+
+def _parse_journal(data: bytes) -> tuple[_PaletteState, ...]:
+    """Parse a v3/v4 RPM palette journal from a legacy enrollment (its digest is ignored)."""
+    if not data.startswith((_V3_PREFIX, _V4_PREFIX)) or not data.endswith(b"\n"):
+        return ()
+    try:
         document = json.loads(data[len(_V3_PREFIX):].decode("ascii"))
-        if type(document) is not dict or document.keys() != {"digest", "states"}:
-            raise ValueError
-        digest, entries = document["digest"], document["states"]
-        if (type(digest) is not str or re.fullmatch(r"[0-9a-f]{64}", digest) is None
-                or type(entries) is not list or not 1 <= len(entries) <= 2):
-            raise ValueError
+        entries = document["states"] if type(document) is dict else None
+        if type(entries) is not list or not 1 <= len(entries) <= 2:
+            return ()
         states = []
-        matrices = set()
         for entry in entries:
             if type(entry) is not dict or entry.keys() != {
                 "thresholds", "widths", "normal", "redline", "enabled", "threshold",
             }:
-                raise ValueError
-            thresholds, widths, normal, redline = (
-                entry[key] for key in ("thresholds", "widths", "normal", "redline")
-            )
-            if any(type(values) is not list or any(type(value) is not int for value in values)
-                   for values in (thresholds, widths, normal, redline)):
-                raise ValueError
+                return ()
+            values = [entry[key] for key in ("thresholds", "widths", "normal", "redline")]
+            if any(type(items) is not list or any(type(item) is not int for item in items) for items in values):
+                return ()
             if type(entry["enabled"]) is not bool or type(entry["threshold"]) is not int:
-                raise ValueError
-            palette = RpmPalette(tuple(widths), tuple(normal), tuple(redline), entry["enabled"], entry["threshold"])
-            state = _PaletteState(tuple(thresholds), palette)
-            matrix = state.report_settings()
-            if matrix in matrices:
-                raise ValueError
-            matrices.add(matrix)
+                return ()
+            thresholds, widths, normal, redline = (tuple(items) for items in values)
+            state = _PaletteState(thresholds, RpmPalette(widths, normal, redline, entry["enabled"], entry["threshold"]))
+            state.report_settings()  # validates every value
             states.append(state)
-        return _PaletteEnrollment(digest, tuple(states), all_buttons=data.startswith(_V4_PREFIX))
-    except (TypeError, ValueError, RecursionError, OverflowError) as error:
-        raise ValueError("The GTS lighting enrollment has an invalid RPM palette journal") from error
+        return tuple(states)
+    except (TypeError, ValueError, KeyError, RecursionError, OverflowError):
+        return ()
 
 
-def _enrolled_signature() -> str | _PaletteEnrollment:
-    flags = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK
+def _legacy_layouts():
+    """RPM layouts from legacy palette journals (moved into the backups), newest first."""
     try:
-        fd = os.open(enrollment_path(), flags)
-    except FileNotFoundError as error:
-        raise ValueError("GTS lighting requires a local profile enrollment") from error
-    with os.fdopen(fd, "rb") as enrollment:
-        info = os.fstat(enrollment.fileno())
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
-            raise ValueError("The GTS lighting enrollment must be a private regular file")
-        data = enrollment.read(_ENROLLMENT_LIMIT + 1)
-    if len(data) <= _ENROLLMENT_LIMIT and data.startswith((_V3_PREFIX, _V4_PREFIX + b"{")):
-        return _read_palette_enrollment(data)
-    if re.fullmatch(rb"(v[24] )?[0-9A-Fa-f]{64}\n", data) is None:
-        raise ValueError("The GTS lighting enrollment has an invalid fingerprint")
-    return data[:-1].decode("ascii").lower()
-
-
-def _save_enrollment(enrollment: str | _PaletteEnrollment) -> None:
-    if isinstance(enrollment, _PaletteEnrollment):
-        states = [
-            {
-                "thresholds": state.thresholds,
-                "widths": state.palette.widths,
-                "normal": state.palette.normal,
-                "redline": state.palette.redline,
-                "enabled": state.palette.enabled,
-                "threshold": state.palette.threshold,
-            }
-            for state in enrollment.states
-        ]
-        prefix = _V4_PREFIX if enrollment.all_buttons else _V3_PREFIX
-        data = prefix + json.dumps(
-            {"digest": enrollment.digest, "states": states}, separators=(",", ":"),
-        ).encode("ascii") + b"\n"
-    else:
-        data = enrollment.encode("ascii") + b"\n"
-    path = enrollment_path()
-    temporary_path = None
-    try:
-        with NamedTemporaryFile(dir=path.parent, delete=False) as temporary:
-            temporary_path = Path(temporary.name)
-            temporary.write(data)
-            temporary.flush()
-            os.fsync(temporary.fileno())
-        os.replace(temporary_path, path)
-        temporary_path = None
-        # Persist the migration before an expanded edit can change the wheel.
-        directory_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        names = sorted((entry for entry in os.listdir(backup_directory()) if entry.startswith(_LEGACY_PREFIX)),
+                       reverse=True)
+    except OSError:
+        return
+    for name in names:
         try:
-            os.fsync(directory_fd)
-        finally:
-            os.close(directory_fd)
+            states = _parse_journal(_read_private(backup_directory() / name, _JOURNAL_LIMIT))
+        except (OSError, ValueError):
+            continue
+        for state in states:
+            yield state.palette.widths, state.palette.normal, state.palette.redline
+
+
+def _matrix(rim: rl.RimLighting) -> slice:
+    return slice(rim.matrix_slots.start, rim.matrix_slots.stop)
+
+
+def _matching_seed(report: bytes, layouts, rim: rl.RimLighting = RIM) -> RpmPalette | None:
+    """The first saved layout that reproduces the wheel's RPM matrix exactly, or None.
+
+    A seed only fills in what the matrix does not show (row lengths, and colours of
+    LEDs that are off or only flash). It never overrides a value the wheel reports.
+    """
+    matrix = _matrix(rim)
+    rev = decode_matrix(report[matrix])
+    if rev.prefix is None:
+        return None
+    thresholds = tuple(report[_STAGE_THRESHOLDS])
+    for widths, normal, redline in layouts:
+        try:
+            palette = RpmPalette(tuple(widths), tuple(normal), tuple(redline), rev.prefix > 0,
+                                 report[_REDLINE_THRESHOLD])
+            if render_matrix(palette, thresholds) == report[matrix]:
+                return palette
+        except (TypeError, ValueError):
+            continue
+    return None
+
+
+_records_lock = Lock()
+
+
+def _load_records() -> dict:
+    try:
+        data = _read_private(wheel_records_path(), _RECORD_LIMIT)
+        document = json.loads(data.decode("utf-8"))
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError):
+        return {}   # informational only; a damaged record is replaced on the next save
+    if type(document) is not dict or document.get("version") != _RECORD_VERSION:
+        return {}
+    wheels = document.get("wheels")
+    return wheels if type(wheels) is dict else {}
+
+
+def _save_records(wheels: dict) -> None:
+    path = wheel_records_path()
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    data = json.dumps({"version": _RECORD_VERSION, "wheels": wheels}, indent=2, sort_keys=True) + "\n"
+    temporary = None
+    try:
+        with NamedTemporaryFile("w", dir=path.parent, prefix=path.name, delete=False, encoding="utf-8") as file:
+            temporary = Path(file.name)
+            os.fchmod(file.fileno(), 0o600)
+            file.write(data)
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(temporary, path)
+        temporary = None
     finally:
-        if temporary_path is not None:
-            temporary_path.unlink(missing_ok=True)
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
-def _upgraded_enrollment(signature: str, report: bytes) -> str:
-    """Authorize precisely the additional fields derived from an enrolled report."""
-    if signature != profile_signature(report):
-        raise ValueError("The GTS lighting profile does not match the local enrollment")
-    return _extended_signature(report)
+def _record_wheel(key: str, report: bytes, *, confirm: bool = False, layout: RpmPalette | None = None,
+                  rim: rl.RimLighting = RIM) -> None:
+    """Remember what this wheel's lighting looked like. Never consulted before a write.
 
+    ``layout`` keeps the RPM row lengths and colours HIDRelay last wrote, so the
+    editor can be seeded again while the wheel still matches them.
+    """
+    now = f"{datetime.now(timezone.utc):%Y-%m-%dT%H:%M:%SZ}"
+    with _records_lock:
+        wheels = _load_records()
+        entry = wheels.get(key)
+        if type(entry) is not dict:
+            if not confirm:
+                return
+            entry = {"rim": rim.key, "confirmed": now}
+        entry.update(last_seen=now, fields=rl.decode(report, rim))
+        if layout is not None:
+            entry["rpm_layout"] = {"widths": list(layout.widths), "normal": list(layout.normal),
+                                   "redline": list(layout.redline)}
+        wheels[key] = entry
+        _save_records(wheels)
+
+
+def _record_layouts(record):
+    layout = record.get("rpm_layout") if type(record) is dict else None
+    if type(layout) is dict:
+        yield layout.get("widths"), layout.get("normal"), layout.get("redline")
+
+
+def _changes_since_last_seen(record: dict, report: bytes, rim: rl.RimLighting = RIM) -> tuple[str, ...]:
+    previous = record.get("fields")
+    if type(previous) is not dict:
+        return ()
+    current = rl.decode(report, rim)
+    return tuple(_FIELD_NAMES[name] for name in _FIELD_NAMES if previous.get(name) != current[name])
+
+
+def wheel_key(profile: WheelProfile, rim_code: int) -> str:
+    """Identify a wheel by a hash of its base serial and rim code; the serial itself is never stored."""
+    return sha256(f"hidrelay-gts-lighting\0{profile.usb_serial or ''}\0{rim_code}".encode()).hexdigest()
+
+
+# ---- device ------------------------------------------------------------------
 
 def _check_simpro_closed() -> None:
     # Wine can listen on loopback directly or on a wildcard that includes it.
@@ -346,17 +429,68 @@ def _get_profile(fd: int) -> bytes:
     return bytes(report)
 
 
+def _same_profile(first: bytes, second: bytes) -> bool:
+    """Equal reads, ignoring bytes 233-235: they are opaque and the wheel changes them on its own."""
+    return first[:rl.CLUTCH_VALUE] == second[:rl.CLUTCH_VALUE] and first[rl.OPAQUE_235 + 1:] == second[rl.OPAQUE_235 + 1:]
+
+
 def _get_stable_profile(fd: int, profile: WheelProfile) -> bytes:
     report = _get_profile(fd)
-    if _get_profile(fd) != report:
+    if not _same_profile(_get_profile(fd), report):
         raise OSError("The GTS lighting profile is changing. Read GTS lighting again")
     _require_same_device(fd, profile)
     return report
 
 
+def _rim_code(rim: rl.RimLighting = RIM, node: tuple[int, int, int] | None = None) -> int:
+    """Identify the rim from the base's rim code (fails closed), as observed on ``node``."""
+    require_rim(rim.family, node=node)
+    state = live_state(node)
+    if state is None or state.code != rim.rim_code:
+        raise RimMismatch(f"The mounted rim is not a {rim.family}; {rim.family} settings were not written.")
+    return state.code
+
+
+def mounted_rim() -> rl.RimLighting:
+    """The lighting entry for the confirmed mounted rim; fails closed for every other state."""
+    state = live_state()
+    if state is None:
+        state = probe_rim()
+    rim = rl.for_family(state.family) if state is not None and state.mounted and not state.ambiguous else None
+    if rim is None:
+        require_rim(RIM.family, state)      # raises with the usual explanation
+        return RIM
+    if not rim.lighting_editable:
+        raise RimMismatch(f"Lighting control needs a capture from the {rim.family} rim; nothing was read or written.")
+    return rim
+
+
+def check_live_profile(report: bytes, rim: rl.RimLighting = RIM, node: tuple[int, int, int] | None = None) -> int:
+    """Check the rim code and the profile structure; raise ProfileCheckError when not editable.
+
+    ``node`` is the open hidraw node the report came from; the rim must have been
+    observed on that node, not on an earlier connection of the wheel.
+    """
+    code = _rim_code(rim, node)
+    problems = rl.check_profile(report, rim)
+    if problems:
+        raise ProfileCheckError(problems, report, code, rim)
+    return code
+
+
+def _decoded(report: bytes, rim: rl.RimLighting = RIM) -> bytes:
+    return bytes(report[offset] for offset in sorted(rl.decoded_offsets(rim)))
+
+
+# ---- decoding ----------------------------------------------------------------
+
 def _threshold_ranks(thresholds: tuple[int, ...] | bytes) -> tuple[int, ...]:
     ordered = sorted(set(thresholds))
     return tuple(ordered.index(threshold) for threshold in thresholds)
+
+
+def _redline_prefix(thresholds: tuple[int, ...], redline: int, enabled: bool) -> int:
+    return 1 + sum(value >= redline for value in thresholds) if enabled else 0
 
 
 def validate_rpm_thresholds(
@@ -365,127 +499,182 @@ def validate_rpm_thresholds(
     if (not isinstance(thresholds, tuple) or len(thresholds) != RPM_STAGE_COUNT
             or any(type(threshold) is not int or not 0 <= threshold <= 100 for threshold in thresholds)):
         raise ValueError("Enter nine GTS RPM stage thresholds from 0% to 100%")
-    if snapshot.rpm_colors is not None:
+    if redline is not None and (type(redline) is not int or not 0 <= redline <= 100):
+        raise ValueError("Enter a GTS RPM redline threshold from 0% to 100%")
+    if snapshot.rpm_palette_editable:
         if _threshold_ranks(snapshot.rpm_thresholds) != _threshold_ranks(thresholds):
             raise ValueError("Keep the existing order and ties among the nine RPM stages")
         if (snapshot.rpm_redline if redline is None else redline) < max(thresholds):
             raise ValueError("Set the GTS RPM redline at or above the highest stage threshold")
         return
+    # Without every LED's colours and row length the redline cells cannot move,
+    # so the stages keep their order and ties relative to the redline as well.
     old = snapshot.rpm_thresholds + (snapshot.rpm_redline,)
-    new = thresholds + (snapshot.rpm_redline,)
+    new = thresholds + (snapshot.rpm_redline if redline is None else redline,)
     if _threshold_ranks(old) != _threshold_ranks(new):
         raise ValueError("Keep the existing RPM threshold order and ties, including the redline")
 
 
-def _decode_button(button: str, value: int) -> ButtonLighting:
+def _decode_button(button: str, value: int, family: str = RIM.family) -> ButtonLighting:
     color = next((name for name, code in _COLORS.items() if code == value & _COLOR_MASK), None)
-    if color is None:
-        raise ValueError(f"Unsupported GTS {button} effect color in the wheel profile")
     effect = next((name for name, code in _EFFECTS.items() if code == value & _TRIGGER_MASK), None)
-    if effect is None:
-        raise ValueError(f"Unsupported GTS {button} lighting effect assignment in the wheel profile")
+    if color is None or effect is None:
+        raise ValueError(f"Unsupported {family} {button} lighting value 0x{value:02x} in the wheel profile")
     return ButtonLighting(color, effect)
 
 
-def _uses_all_buttons(signature: str | _PaletteEnrollment) -> bool:
-    if isinstance(signature, _PaletteEnrollment):
-        return signature.all_buttons
-    return signature.startswith(_V4_PREFIX.decode("ascii"))
+def _full_palette(snapshot: LightingSnapshot, normal, redline, enabled: bool, threshold: int) -> RpmPalette:
+    rev = decode_matrix(snapshot._report[_matrix(snapshot.rim)])
+    seed = snapshot._seed
+    widths = seed.widths if seed else rev.widths
+    return RpmPalette(tuple(widths), tuple(normal), tuple(redline), enabled, threshold)
 
 
-def _snapshot(
-    fd: int, profile: WheelProfile, report: bytes, signature: str | _PaletteEnrollment,
-    *, allow_changed_rpm: bool = False, allow_compatible_preset: bool = False,
-) -> LightingSnapshot:
-    palette = None
-    rpm_enrollment_mismatch = False
-    compatible_preset = False
-    if isinstance(signature, _PaletteEnrollment):
-        compatible_preset = signature.verify_layout(report, allow_compatible_preset=allow_compatible_preset)
-        state = signature.find_rpm_state(report)
-        # Two states may mean an interrupted write. Require a complete saved
-        # state before allowing any further edits in that case.
-        if state is None and (not allow_changed_rpm or len(signature.states) != 1):
-            raise ValueError("The GTS lighting profile does not match the local enrollment")
-        rpm_enrollment_mismatch = state is None
-        if state is not None:
-            palette = state.palette
-        extended = True
-    else:
-        all_buttons = _uses_all_buttons(signature)
-        extended = all_buttons or signature.startswith(_V2_PREFIX)
-        fingerprint = _extended_signature(report, all_buttons=all_buttons) if extended else profile_signature(report)
-        if fingerprint != signature:
-            raise ValueError("The GTS lighting profile does not match the local enrollment")
-    b4 = _decode_button("B4", report[_COLOR_OFFSET])
-    buttons = None
-    try:
-        buttons = tuple(_decode_button(name, report[offset]) for name, offset in _BUTTON_OFFSETS.items())
-    except ValueError:
-        if compatible_preset or _uses_all_buttons(signature):
-            raise
-    brightness, duplicate = (report[offset] for offset in _BRIGHTNESS_OFFSETS)
-    if brightness != duplicate or brightness > 100:
-        brightness = None
+def _snapshot(fd: int, profile: WheelProfile, report: bytes, key: str, *, first_run: bool = False,
+              changed: tuple[str, ...] = (), backup: Path | None = None, record=None,
+              rim: rl.RimLighting = RIM) -> LightingSnapshot:
+    buttons = tuple(_decode_button(name, report[offset], rim.family) for name, offset in rim.buttons)
+    names = [name for name, _ in rim.buttons]
+    b4 = buttons[names.index(primary_button(rim))]
     thresholds = tuple(report[_STAGE_THRESHOLDS])
     redline = report[_REDLINE_THRESHOLD]
-    supports_extended = brightness is not None and max(thresholds + (redline,)) <= 100
-    if extended and not supports_extended:
-        raise ValueError("Unsupported GTS brightness or RPM stage values in the wheel profile")
+    if not rim.rev_columns or "rev_colors" not in rim.editable:
+        return LightingSnapshot(
+            b4.color, b4.effect, report[rl.BRIGHTNESS], thresholds, redline, True, profile, _node_identity(fd),
+            report, buttons=buttons, first_run=first_run, changed_since_last_seen=changed,
+            backup=backup, _wheel_key=key, rim=rim,
+        )
+    matrix = _matrix(rim)
+    rev = decode_matrix(report[matrix])
+    # Legacy palette journals only ever described the GTS.
+    legacy = _legacy_layouts() if rim.key == RIM.key else ()
+    seed = _matching_seed(report, chain(_record_layouts(record), legacy), rim)
+    normal, redline_colors = rev.normal, rev.redline
+    enabled = None if rev.prefix is None else rev.prefix > 0
+    if seed is not None:
+        normal = tuple(seed.normal[i] if value is None else value for i, value in enumerate(normal))
+        redline_colors = tuple(seed.redline[i] if value is None else value for i, value in enumerate(redline_colors))
+        enabled = seed.enabled
+    widths = seed.widths if seed is not None else rev.widths
+    editable = False
+    if rev.canonical and enabled is not None and None not in (*widths, *normal, *redline_colors):
+        try:
+            palette = RpmPalette(tuple(widths), normal, redline_colors, enabled, redline)
+            editable = render_matrix(palette, thresholds) == report[matrix]
+        except ValueError:
+            editable = False
     return LightingSnapshot(
-        b4.color, b4.effect, brightness, thresholds, redline, supports_extended, profile, _node_identity(fd), report,
-        rpm_colors=palette.normal if palette else None,
-        rpm_redline_colors=palette.redline if palette else None,
-        rpm_redline_enabled=palette.enabled if palette else None,
-        buttons=buttons,
-        rpm_enrollment_mismatch=rpm_enrollment_mismatch,
-        compatible_preset=compatible_preset,
+        b4.color, b4.effect, report[rl.BRIGHTNESS], thresholds, redline, True, profile, _node_identity(fd), report,
+        rpm_colors=normal, rpm_redline_colors=redline_colors, rpm_redline_enabled=enabled, buttons=buttons,
+        rpm_palette_editable=editable, first_run=first_run, changed_since_last_seen=changed,
+        backup=backup, _wheel_key=key, _seed=seed, rim=rim,
     )
 
 
-def read_lighting() -> LightingSnapshot:
+# ---- public API ----------------------------------------------------------------
+
+_first_run_backups: dict[str, bytes] = {}
+
+
+def read_lighting(rim: rl.RimLighting | None = None) -> LightingSnapshot:
+    """Read, identify and check the profile. A first read of a wheel also saves a raw backup."""
+    rim = rim or mounted_rim()
     with reserve_wheel_access():
-        signature = _enrolled_signature()
+        migrate_legacy_enrollment()
         profile = _current_profile()
         with _device(profile) as fd:
             _verify_firmware(fd, profile)
             report = _get_stable_profile(fd, profile)
-            return _snapshot(fd, profile, report, signature,
-                             allow_changed_rpm=True, allow_compatible_preset=True)
-
-
-def enroll_rpm_palette(active: bytes, inactive: bytes) -> LightingSnapshot:
-    """Enroll the normal and redline palettes from a paired SimPro capture."""
-    for report in (active, inactive):
-        if type(report) is not bytes:
-            raise ValueError("Provide both complete binary GTS profile reports")
-        _validate_report_header(report)
-    state = _PaletteState(tuple(active[_STAGE_THRESHOLDS]), palette_from_pair(active, inactive))
-    if state.report_settings() != _rpm_settings(active):
-        raise ValueError("The paired GTS profile reports do not reproduce the active RPM settings")
-
-    with reserve_wheel_access():
-        signature = _enrolled_signature()
-        if isinstance(signature, _PaletteEnrollment):
-            raise ValueError("The GTS RPM palette is already enrolled")
-        profile = _current_profile()
-        with _device(profile) as fd:
-            _verify_firmware(fd, profile)
-            _check_simpro_closed()
-            report = _get_stable_profile(fd, profile)
-            _snapshot(fd, profile, report, signature)
-            if _rpm_settings(report) != _rpm_settings(active):
-                raise ValueError("The active capture does not match the current wheel RPM settings")
-            all_buttons = _uses_all_buttons(signature)
-            enrollment = _PaletteEnrollment(
-                _palette_signature(report, all_buttons=all_buttons), (state,), all_buttons=all_buttons,
-            )
-            snapshot = _snapshot(fd, profile, report, enrollment)
-            _save_enrollment(enrollment)
+            code = check_live_profile(report, rim, _node_identity(fd))
+            key = wheel_key(profile, code)
+            record = _load_records().get(key)
+            if type(record) is not dict:
+                backup = None
+                if _first_run_backups.get(key) != report:
+                    backup = save_gts_report_backup(backup_directory(), report)
+                    _first_run_backups[key] = report
+                return _snapshot(fd, profile, report, key, first_run=True, backup=backup, rim=rim)
+            snapshot = _snapshot(fd, profile, report, key, changed=_changes_since_last_seen(record, report, rim),
+                                 record=record, rim=rim)
+            _record_wheel(key, report, rim=rim)
             return snapshot
 
 
-def _send_profile(fd: int, profile: WheelProfile, report: bytes) -> None:
+def confirm_wheel(snapshot: LightingSnapshot) -> LightingSnapshot:
+    """Save the per-wheel record after the user confirmed the first-run preview."""
+    if not snapshot.first_run:
+        return snapshot
+    _record_wheel(snapshot._wheel_key, snapshot._report, confirm=True, rim=snapshot.rim)
+    return replace(snapshot, first_run=False)
+
+
+def capture_profile(report: bytes | None = None) -> dict:
+    """Raw profile plus decoded fields and check results, for a rim capture export.
+
+    Without ``report`` this reads the wheel once (read-only, no rim requirement
+    beyond a mounted rim code being known).
+    """
+    if report is None:
+        with reserve_wheel_access():
+            profile = _current_profile()
+            with _device(profile) as fd:
+                report = _get_stable_profile(fd, profile)
+    state = live_state()
+    return rl.capture_profile(report, _capture_rim(state), rim_code=state.code if state is not None else None)
+
+
+def _capture_rim(state) -> rl.RimLighting | None:
+    """The lighting table for a capture: only for a single, confirmed rim (never a shared code guess)."""
+    if state is None or not state.mounted or state.ambiguous:
+        return None
+    rim = rl.for_family(state.family)
+    return rim if rim is not None and rim.rim_code == state.code else None
+
+
+def collect_capture(rim_info: dict) -> dict:
+    """The rim_capture collector: one read-only profile read, shaped as rim_capture.build_payload expects.
+
+    ``rim_info`` is the description from the Lighting tab (key, model, code, detection_rule).
+    """
+    try:
+        with reserve_wheel_access():
+            profile = _current_profile()
+            with _device(profile) as fd:
+                firmware = unpack_from("<H", _read_status(fd), _FIRMWARE_OFFSET)[0]
+                report = _get_stable_profile(fd, profile)
+    except (OSError, ValueError, RuntimeError) as error:
+        raise rim_capture.CaptureUnavailable(
+            f"Could not read the rim profile for a capture. {error or type(error).__name__}") from error
+    state = live_state()
+    rim = _capture_rim(state)
+    if state is None or rim_info.get("code") != state.code:
+        raise rim_capture.CaptureUnavailable("The mounted rim changed. Try the capture again.")
+    return {
+        "base_model": profile.model or "",
+        "usb_revision": profile.usb_revision or "",
+        "firmware_number": firmware,
+        "profile_hex": report.hex(),
+        "decoded": rl.capture_fields(report, rim),
+        "rim_model": rim_info.get("model", ""),
+        "rim_code": state.code,
+        "detection_rule": rim_info.get("detection_rule", ""),
+    }
+
+
+def describe_preview(snapshot: LightingSnapshot) -> str:
+    """A short plain-text summary of the decoded profile for the first-run confirmation."""
+    lines = [f"Brightness: {snapshot.brightness}%"]
+    for name, setting in zip(snapshot.button_names, snapshot.buttons or ()):
+        lines.append(f"{name}: {setting.color}, {setting.effect}")
+    lines.append("RPM thresholds: " + ", ".join(f"{value}%" for value in snapshot.rpm_thresholds)
+                 + f"; redline {snapshot.rpm_redline}%")
+    if snapshot.backup is not None:
+        lines.append(f"Backup saved: {snapshot.backup}")
+    return "\n".join(lines)
+
+
+def _send_profile(fd: int, profile: WheelProfile, report: bytes, rim: rl.RimLighting = RIM) -> None:
+    require_rim(rim.family, node=_node_identity(fd))
     # A SET part replaces the GET report ID with a two-byte part header.
     parts = []
     for index in range(_PART_COUNT):
@@ -500,168 +689,221 @@ def _send_profile(fd: int, profile: WheelProfile, report: bytes) -> None:
             _check_simpro_closed()
         data = bytearray(part)
         if ioctl(fd, _SET_PART, data, True) != len(data):
-            raise OSError("Incomplete GTS lighting write")
+            raise OSError(f"Incomplete {rim.family} lighting write")
 
 
-def _readback(fd: int, profile: WheelProfile, expected: bytes) -> None:
+class _ReadbackError(OSError):
+    pass
+
+
+def _readback(fd: int, profile: WheelProfile, base: bytes, expected: bytes, rim: rl.RimLighting = RIM) -> bytes:
+    """Wait for two equal reads that confirm ``expected`` semantically; return the readback."""
+    mismatches = []
     for _ in range(5):
         sleep(0.05)
-        if _get_profile(fd) == expected and _get_profile(fd) == expected:
+        first = _get_profile(fd)
+        if not _same_profile(_get_profile(fd), first):
+            mismatches = ["the profile was still changing"]
+            continue
+        mismatches = rl.readback_mismatches(rim, base, expected, first)
+        if not mismatches:
             _require_same_device(fd, profile)
-            return
-    raise OSError("The wheel did not confirm the requested settings and preservation of the full lighting profile")
+            return first
+    raise _ReadbackError("The wheel did not confirm the lighting change: " + "; ".join(mismatches[:3]))
+
+
+def _restore(fd: int, profile: WheelProfile, backup: bytes, rim: rl.RimLighting = RIM) -> str:
+    try:
+        _send_profile(fd, profile, backup, rim)
+        _readback(fd, profile, backup, backup, rim)
+    except (OSError, ValueError) as error:
+        return f"The automatic restore could not be verified ({error})"
+    return "The previous lighting was restored and verified"
 
 
 def apply_color(snapshot: LightingSnapshot, color: str) -> LightingSnapshot:
     if color is None:
-        raise ValueError("Select a supported GTS B4 effect color")
+        raise ValueError(f"Select a supported {snapshot.rim.family} {primary_button(snapshot.rim)} effect color")
     return apply_lighting(snapshot, color=color)
+
+
+_COUNT_WORDS = {9: "nine", 15: "fifteen"}
+
+
+def _colour_changes(name, requested, previous, palette_editable, family=RIM.family):
+    """Validate a per-LED colour tuple; None stays None only where the matrix hides the colour."""
+    if requested is None:
+        return None
+    count = len(previous) if previous is not None else RPM_STAGE_COUNT
+    message = f"Select {_COUNT_WORDS.get(count, count)} supported {family} RPM colors"
+    if not isinstance(requested, tuple) or previous is None or len(requested) != count:
+        raise ValueError(message)
+    for value, old in zip(requested, previous):
+        if value is None and old is None:
+            continue
+        if type(value) is not int or not 1 <= value <= len(COLOR_CHOICES):
+            raise ValueError(message)
+        if value != old and old is None and not palette_editable:
+            raise ValueError(f"The wheel's RPM matrix does not show that {name} color, so it cannot be changed")
+    return requested
 
 
 def apply_lighting(
     snapshot: LightingSnapshot, *, color: str | None = None, effect: str | None = None,
     brightness: int | None = None, rpm_thresholds: tuple[int, ...] | None = None,
-    rpm_colors: tuple[int, ...] | None = None, rpm_redline_colors: tuple[int, ...] | None = None,
+    rpm_colors: tuple[int | None, ...] | None = None, rpm_redline_colors: tuple[int | None, ...] | None = None,
     rpm_redline_enabled: bool | None = None, rpm_redline_threshold: int | None = None,
     buttons: dict[str, ButtonLighting] | None = None,
 ) -> LightingSnapshot:
+    rim = snapshot.rim
+    family = rim.family
+    primary = primary_button(rim)
+    if snapshot.first_run:
+        raise ValueError("Confirm the lighting preview for this wheel before the first change")
+    if not rim.lighting_editable:
+        raise ValueError(f"Lighting control needs a capture from the {family} rim")
     if color is not None and (not isinstance(color, str) or color not in _COLORS):
-        raise ValueError("Select a supported GTS B4 effect color")
+        raise ValueError(f"Select a supported {family} {primary} effect color")
     if effect is not None and (not isinstance(effect, str) or effect not in _EFFECTS):
-        raise ValueError("Select a supported GTS B4 lighting effect assignment")
+        raise ValueError(f"Select a supported {family} {primary} lighting effect assignment")
     button_changes = {}
+    previous_buttons = dict(zip(snapshot.button_names, snapshot.buttons or ()))
     if buttons is not None:
-        if not isinstance(buttons, dict) or (buttons and snapshot.buttons is None):
-            raise ValueError("Read a profile with supported GTS button lighting settings")
-        if "B4" in buttons and (color is not None or effect is not None):
-            raise ValueError("Provide one setting per GTS button")
-        previous_buttons = dict(zip(BUTTON_CHOICES, snapshot.buttons or ()))
+        if not isinstance(buttons, dict):
+            raise ValueError(f"Select a supported color and lighting effect for each {family} button")
+        if primary in buttons and (color is not None or effect is not None):
+            raise ValueError(f"Provide one setting per {family} button")
         for button, setting in buttons.items():
             if (button not in previous_buttons or not isinstance(setting, ButtonLighting)
                     or not isinstance(setting.color, str) or setting.color not in _COLORS
                     or not isinstance(setting.effect, str) or setting.effect not in _EFFECTS):
-                raise ValueError("Select a supported color and lighting effect for each GTS button")
-            if button == "B4":
-                color, effect = setting.color, setting.effect
-            elif setting != previous_buttons[button]:
+                raise ValueError(f"Select a supported color and lighting effect for each {family} button")
+            if setting != previous_buttons[button]:
                 button_changes[button] = setting
+    if color is not None or effect is not None:
+        b4 = previous_buttons.get(primary, ButtonLighting(snapshot.color, snapshot.effect))
+        setting = ButtonLighting(color or b4.color, effect or b4.effect)
+        if setting != b4:
+            button_changes[primary] = setting
+    for button, setting in button_changes.items():
+        if button in rim.colour_only and setting.effect != previous_buttons[button].effect:
+            raise ValueError(f"The {family} {button} effect is kept as read; only its colour can change")
     if brightness is not None and (type(brightness) is not int or not 0 <= brightness <= 100):
-        raise ValueError("Enter a GTS lighting brightness from 0% to 100%")
-    for colors in (rpm_colors, rpm_redline_colors):
-        if colors is not None and (
-            not isinstance(colors, tuple) or len(colors) != RPM_STAGE_COUNT
-            or any(type(value) is not int or not 1 <= value <= len(COLOR_CHOICES) for value in colors)
-        ):
-            raise ValueError("Select nine supported GTS RPM colors")
+        raise ValueError(f"Enter a {family} lighting brightness from 0% to 100%")
     if rpm_redline_enabled is not None and type(rpm_redline_enabled) is not bool:
-        raise ValueError("Set whether the GTS RPM redline is enabled")
+        raise ValueError(f"Set whether the {family} RPM redline is enabled")
     if rpm_redline_threshold is not None and (
         type(rpm_redline_threshold) is not int or not 0 <= rpm_redline_threshold <= 100
     ):
-        raise ValueError("Enter a GTS RPM redline threshold from 0% to 100%")
-    palette_fields = (
-        ("normal", rpm_colors, snapshot.rpm_colors),
-        ("redline", rpm_redline_colors, snapshot.rpm_redline_colors),
-        ("enabled", rpm_redline_enabled, snapshot.rpm_redline_enabled),
-        ("threshold", rpm_redline_threshold, snapshot.rpm_redline),
-    )
-    if snapshot.rpm_colors is None and any(value is not None for _, value, _ in palette_fields):
-        raise ValueError("Enroll both GTS RPM palettes before editing RPM colors or redline")
-    if snapshot.rpm_enrollment_mismatch and rpm_thresholds is not None:
-        raise ValueError("Read an enrolled GTS RPM palette before editing RPM thresholds")
+        raise ValueError(f"Enter a {family} RPM redline threshold from 0% to 100%")
+    requested = {
+        "buttons": bool(button_changes),
+        "brightness": brightness is not None and brightness != snapshot.brightness,
+        "thresholds": rpm_thresholds is not None and rpm_thresholds != snapshot.rpm_thresholds,
+        "redline": (rpm_redline_threshold is not None and rpm_redline_threshold != snapshot.rpm_redline)
+                   or (rpm_redline_enabled is not None and rpm_redline_enabled != snapshot.rpm_redline_enabled),
+        "rev_colors": (rpm_colors is not None and rpm_colors != snapshot.rpm_colors)
+                      or (rpm_redline_colors is not None and rpm_redline_colors != snapshot.rpm_redline_colors),
+    }
+    blocked = sorted(name for name, wanted in requested.items() if wanted and name not in rim.editable)
+    if blocked:
+        raise ValueError(f"{family} lighting does not allow changing: {', '.join(blocked)}")
+    editable = snapshot.rpm_palette_editable
+    normal = _colour_changes("normal", rpm_colors, snapshot.rpm_colors, editable, family) or snapshot.rpm_colors
+    redline_colors = (_colour_changes("redline", rpm_redline_colors, snapshot.rpm_redline_colors, editable, family)
+                      or snapshot.rpm_redline_colors)
     thresholds = snapshot.rpm_thresholds if rpm_thresholds is None else rpm_thresholds
+    redline = snapshot.rpm_redline if rpm_redline_threshold is None else rpm_redline_threshold
     if rpm_thresholds is not None or rpm_redline_threshold is not None:
         validate_rpm_thresholds(snapshot, thresholds, redline=rpm_redline_threshold)
-
-    palette_changes = {
-        key: value for key, value, previous in palette_fields if value is not None and value != previous
-    }
-    stages_edit = thresholds != snapshot.rpm_thresholds
-    expanded_edit = (bool(palette_changes or button_changes) or stages_edit
-                     or (effect is not None and effect != snapshot.effect)
-                     or (brightness is not None and brightness != snapshot.brightness))
-    if expanded_edit and not snapshot.supports_extended_editing:
-        raise ValueError("The enrolled GTS lighting profile has unsupported brightness or RPM stage values")
-    color_edit = color is not None and color != snapshot.color
-    will_write = expanded_edit or color_edit
+    enabled = snapshot.rpm_redline_enabled if rpm_redline_enabled is None else rpm_redline_enabled
+    if enabled is None and rpm_redline_enabled is not None:
+        raise ValueError("The wheel's RPM matrix layout is not recognized, so the redline cannot be switched")
+    matrix = _matrix(rim)
+    if rim.rev_columns and "rev_colors" in rim.editable:
+        rev = decode_matrix(snapshot._report[matrix])
+        # The wheel's own layout is whatever it reads back (it may rewrite thresholds without
+        # re-rendering the matrix), so only a requested change of the redline switch or of
+        # the redline cell count counts as a layout change.
+        layout_changes = (enabled != snapshot.rpm_redline_enabled
+                          or (enabled is not None and rev.prefix is not None
+                              and _redline_prefix(thresholds, redline, enabled)
+                              != _redline_prefix(snapshot.rpm_thresholds, snapshot.rpm_redline, enabled)))
+    else:
+        layout_changes = False
+    if layout_changes and not editable:
+        raise ValueError("The redline layout cannot change because the wheel's RPM matrix does not show "
+                         "every LED's colours and row length")
+    # Untested rims: the per-serial, per-rim "not physically tested" acknowledgement comes first.
+    settings_gate.require_lighting_ack(rim.key, getattr(snapshot._profile, "usb_serial", None), tested=rim.tested)
 
     with reserve_wheel_access():
         profile = _current_profile()
-        stale = "The selected wheel or GTS lighting profile changed. Read GTS lighting again"
+        stale = f"The selected wheel or {family} lighting profile changed. Read {family} lighting again"
         if profile != snapshot._profile:
             raise ValueError(stale)
-        with _device(profile, write=will_write) as fd:
+        with _device(profile, write=True) as fd:
             if _node_identity(fd) != snapshot._node_identity:
                 raise ValueError(stale)
             _verify_firmware(fd, profile)
-            report = _get_stable_profile(fd, profile)
-            if report != snapshot._report:
+            fresh = _get_stable_profile(fd, profile)
+            code = check_live_profile(fresh, rim, _node_identity(fd))
+            key = wheel_key(profile, code)
+            if key != snapshot._wheel_key or _decoded(fresh, rim) != _decoded(snapshot._report, rim):
                 raise ValueError(stale)
-            signature = _enrolled_signature()
-            current = _snapshot(fd, profile, report, signature,
-                                allow_changed_rpm=True, allow_compatible_preset=True)
-            if current != snapshot:
-                raise ValueError(stale)
-            if not will_write:
-                return current
 
-            updated = bytearray(report)
+            # Read-modify-write: start from the fresh read and change decoded fields only.
+            updated = bytearray(fresh)
+            offsets = rim.button_offsets
             for button, setting in button_changes.items():
-                updated[_BUTTON_OFFSETS[button]] = _COLORS[setting.color] | _EFFECTS[setting.effect]
-            if color is not None:
-                updated[_COLOR_OFFSET] = (updated[_COLOR_OFFSET] & _TRIGGER_MASK) | _COLORS[color]
-            if effect is not None:
-                updated[_COLOR_OFFSET] = (updated[_COLOR_OFFSET] & _COLOR_MASK) | _EFFECTS[effect]
+                updated[offsets[button]] = _COLORS[setting.color] | _EFFECTS[setting.effect]
             if brightness is not None:
-                for offset in _BRIGHTNESS_OFFSETS:
-                    updated[offset] = brightness
+                updated[rl.BRIGHTNESS] = brightness   # byte 234 stays as read
             updated[_STAGE_THRESHOLDS] = bytes(thresholds)
-            backup = None
+            updated[_REDLINE_THRESHOLD] = redline
+            colour_edit = normal != snapshot.rpm_colors or redline_colors != snapshot.rpm_redline_colors
+            palette = _full_palette(snapshot, normal, redline_colors, enabled, redline) if editable else None
+            if layout_changes or (colour_edit and editable):
+                updated[matrix] = render_matrix(palette, thresholds)
+            elif colour_edit:
+                updated[matrix] = recolor_matrix(
+                    fresh[matrix],
+                    tuple(new if new != old else None for new, old in zip(normal, snapshot.rpm_colors)),
+                    tuple(new if new != old else None for new, old in zip(redline_colors, snapshot.rpm_redline_colors)),
+                )
+            expected = bytes(updated)
+            decoded = rl.decoded_offsets(rim)
+            if any(expected[i] != fresh[i] for i in range(_PROFILE_SIZE) if i not in decoded):
+                raise ValueError("Internal error: an edit touched a byte outside the decoded fields")
+            problems = rl.check_profile(expected, rim)
+            if problems:
+                raise ValueError(f"The requested lighting is not valid: {problems[0]}")
+            if expected == fresh:
+                if palette is not None and colour_edit:
+                    # Only colours the matrix does not show changed: keep them for the editor.
+                    _record_wheel(key, fresh, layout=palette, rim=rim)
+                    return _snapshot(fd, profile, fresh, key, record=_load_records().get(key), rim=rim)
+                return snapshot
+
+            _check_simpro_closed()
+            directory = backup_directory()
             try:
-                pending = None
-                migrate_buttons = bool(button_changes) and not current.compatible_preset and not _uses_all_buttons(signature)
-                if isinstance(signature, _PaletteEnrollment):
-                    if migrate_buttons:
-                        pending = replace(
-                            signature, digest=_palette_signature(report, all_buttons=True), all_buttons=True,
-                        )
-                    if palette_changes or stages_edit:
-                        previous = signature.match(report, allow_compatible_preset=current.compatible_preset)
-                        candidate = _PaletteState(thresholds, replace(previous.palette, **palette_changes))
-                        settings = candidate.report_settings()
-                        stage_end = RPM_STAGE_COUNT + 1
-                        updated[_STAGE_THRESHOLDS.start:_REDLINE_THRESHOLD + 1] = settings[:stage_end]
-                        updated[_RPM_MATRIX] = settings[stage_end:]
-                        # An inactive or fully masked color can change without changing a USB byte.
-                        # A single entry then gives that same matrix the newly selected color.
-                        states = (candidate,) if settings == _rpm_settings(report) else (previous, candidate)
-                        pending = replace(pending or signature, states=states)
-                elif migrate_buttons:
-                    pending = _extended_signature(report, all_buttons=True)
-                elif expanded_edit and not (_uses_all_buttons(signature) or signature.startswith(_V2_PREFIX)):
-                    pending = _upgraded_enrollment(signature, report)
-                expected = bytes(updated)
-                result = _snapshot(fd, profile, expected, pending or signature,
-                                   allow_changed_rpm=True, allow_compatible_preset=current.compatible_preset)
-                if pending is not None or expected != report:
-                    _check_simpro_closed()
-                if expected != report:
-                    directory = enrollment_path().with_name("gts-lighting-backups")
-                    try:
-                        backup = save_gts_report_backup(directory, report)
-                    except OSError as error:
-                        raise OSError(f"Could not save a GTS lighting backup in {directory}. "
-                                      f"The apply was canceled. {error}") from error
-                    if _get_stable_profile(fd, profile) != report:
-                        raise ValueError("The GTS lighting profile changed while saving the backup")
-                if pending is not None:
-                    if signature != _enrolled_signature():
-                        raise ValueError("The GTS lighting profile does not match the local enrollment")
-                    _save_enrollment(pending)
-                if expected != report:
-                    _send_profile(fd, profile, expected)
-                    _readback(fd, profile, expected)
-                return result
+                backup = save_gts_report_backup(directory, fresh)
+            except OSError as error:
+                raise OSError(f"Could not save a {family} lighting backup in {directory}. "
+                              f"The apply was canceled. {error}") from error
+            if not _same_profile(_get_stable_profile(fd, profile), fresh):
+                raise ValueError(f"The {family} lighting profile changed while saving the backup. Nothing was written. "
+                                 f"Backup: {backup}")
+            try:
+                _send_profile(fd, profile, expected, rim)
+                readback = _readback(fd, profile, fresh, expected, rim)
+            except _ReadbackError as error:
+                raise OSError(f"{error}. {_restore(fd, profile, fresh, rim)}. "
+                              f"Before-change {family} lighting backup: {backup}. "
+                              "Read GTS lighting again before retrying") from error
             except (OSError, ValueError) as error:
-                backup_message = f" Before-change GTS lighting backup: {backup}." if backup is not None else ""
-                raise OSError(f"{error}.{backup_message} Read GTS lighting again before retrying") from error
+                raise OSError(f"{error}. Before-change {family} lighting backup: {backup}. "
+                              "Read GTS lighting again before retrying") from error
+            _record_wheel(key, readback, layout=palette, rim=rim)
+            return _snapshot(fd, profile, readback, key, record=_load_records().get(key), rim=rim)

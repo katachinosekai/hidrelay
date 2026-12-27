@@ -1,35 +1,41 @@
-"""Set up the user-level launchers for a trusted, extracted Bridge bundle."""
+"""Set up the user-level HIDRelay launchers for a trusted, extracted bundle."""
 
 import argparse
 import os
 from pathlib import Path
-import re
 import shutil
+import sys
 import tempfile
 
-from app_updater import ELF_MACHINES, STABLE_LINKS, UpdateError, Updater, check_launcher, reserve_update
+from app_updater import (
+    ELF_MACHINES, LEGACY_LINKS, STABLE_LINKS, UpdateError, Updater, check_launcher, reserve_update,
+)
 
 
-def legacy_pointer(updater, bin_dir):
-    targets = [(bin_dir / name).readlink() if (bin_dir / name).is_symlink() else None
-               for name in STABLE_LINKS]
-    if all(target is None for target in targets):
-        return None
-    previous = targets[0]
-    if previous is None:
-        raise UpdateError("An existing Simagic Bridge launcher uses a different installation.")
-    previous = previous.parent
-    if (previous.parent != updater.versions or not re.fullmatch(r"[a-f0-9]{7,40}", previous.name)
-            or previous.is_symlink() or not previous.is_dir()
-            or targets != [previous / path for path in STABLE_LINKS.values()]
-            or not all(target.is_file() for target in targets)):
-        raise UpdateError("An existing Simagic Bridge launcher uses a different installation.")
-    return Path("versions") / previous.name
+def legacy_link_targets(updater, bin_dir):
+    """Return the deprecated Simagic Bridge links that this installation takes over.
+
+    A link is taken over only when it points into the old Simagic Bridge
+    installation folder (or already at this installation). Anything else is left
+    alone. The old installation folder itself is never changed.
+    """
+    adopted = {}
+    for name, path in LEGACY_LINKS.items():
+        link = bin_dir / name
+        if not link.is_symlink():
+            continue
+        target = Path(os.path.abspath(link.parent / link.readlink()))
+        if target == updater.current / path or (
+                target.is_relative_to(updater.legacy_root) and not updater.legacy_root.is_symlink()):
+            adopted[name] = link.readlink()
+        else:
+            print(f"HIDRelay: left {link} unchanged because it points to {target}.", file=sys.stderr)
+    return adopted
 
 
 def install_bundle(updater):
     if updater.architecture not in ELF_MACHINES:
-        raise UpdateError("This Linux architecture has no supported Simagic Bridge package.")
+        raise UpdateError("This Linux architecture has no supported HIDRelay package.")
     check_launcher(updater.directory, updater.architecture)
     if not all((updater.directory / path).is_file() for path in STABLE_LINKS.values()):
         raise UpdateError("The extracted bundle is missing a launcher.")
@@ -39,59 +45,65 @@ def install_bundle(updater):
         if updater.root.is_symlink() or updater.versions.is_symlink():
             raise UpdateError("The managed installation folders cannot be symbolic links.")
         if os.path.lexists(updater.current) or os.path.lexists(destination):
-            raise UpdateError("A managed installation already exists. Open it from ~/.local/bin/simagic-ffb-gui.")
-        for name in STABLE_LINKS:
+            raise UpdateError("A managed installation already exists. Open it from ~/.local/bin/hidrelay-gui.")
+        for name, path in STABLE_LINKS.items():
             link = bin_dir / name
-            if os.path.lexists(link) and not link.is_symlink():
+            if os.path.lexists(link) and (not link.is_symlink() or Path(
+                    os.path.abspath(link.parent / link.readlink())) != updater.current / path):
                 raise UpdateError(f"An existing launcher already uses {link}.")
-        previous = legacy_pointer(updater, bin_dir)
+        legacy = {name: target for name, target in legacy_link_targets(updater, bin_dir).items()
+                  if (updater.directory / LEGACY_LINKS[name]).is_file()}
         updater.versions.mkdir(parents=True, exist_ok=True)
         bin_dir.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix=".install-", dir=updater.versions) as directory, \
-                tempfile.TemporaryDirectory(prefix=".simagic-links-", dir=bin_dir) as links:
+                tempfile.TemporaryDirectory(prefix=".hidrelay-links-", dir=bin_dir) as links:
             temporary = Path(directory)
             pending = Path(links)
             bundle = temporary / "payload"
             shutil.copytree(updater.directory, bundle, ignore=shutil.ignore_patterns("__pycache__"))
             pointer = temporary / "current"
             pointer.symlink_to(Path("versions") / updater.build.version)
-            for name, path in STABLE_LINKS.items():
+            targets = {**STABLE_LINKS, **{name: LEGACY_LINKS[name] for name in legacy}}
+            for name, path in targets.items():
                 (pending / name).symlink_to(updater.current / path)
-                if previous:
-                    (pending / f"{name}.previous").symlink_to(updater.root / previous / path)
+            for name, previous in legacy.items():
+                (pending / f"{name}.previous").symlink_to(previous)
 
             replaced = []
-            installed = False
+            installed = activated = False
             try:
                 bundle.rename(destination)
                 installed = True
-                if previous:
-                    updater.current.symlink_to(previous)
-                for name in STABLE_LINKS:
+                pointer.replace(updater.current)
+                activated = True
+                for name in targets:
                     (pending / name).replace(bin_dir / name)
                     replaced.append(name)
-                pointer.replace(updater.current)
             except OSError:
                 for name in reversed(replaced):
-                    if previous:
+                    if name in legacy:
                         (pending / f"{name}.previous").replace(bin_dir / name)
                     else:
                         (bin_dir / name).unlink()
-                if previous and updater.current.is_symlink() and updater.current.readlink() == previous:
+                if activated:
                     updater.current.unlink()
                 if installed:
                     shutil.rmtree(destination)
                 raise
+    return sorted(legacy)
 
 
 def main():
     argparse.ArgumentParser(description=__doc__).parse_args()
     try:
         updater = Updater(Path(__file__).resolve().parent.parent)
-        install_bundle(updater)
+        adopted = install_bundle(updater)
     except (OSError, UpdateError) as error:
-        raise SystemExit(f"Simagic Bridge: {error}") from error
-    print(f"Installed Simagic Bridge {updater.build.version}. Open ~/.local/bin/simagic-ffb-gui.")
+        raise SystemExit(f"HIDRelay: {error}") from error
+    print(f"Installed HIDRelay {updater.build.version}. Open ~/.local/bin/hidrelay-gui.")
+    if adopted:
+        print(f"The deprecated {', '.join(adopted)} launchers now open HIDRelay "
+              "for one more release. Switch Steam launch options to ~/.local/bin/hidrelay-run.")
 
 
 if __name__ == "__main__":

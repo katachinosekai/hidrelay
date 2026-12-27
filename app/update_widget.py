@@ -1,4 +1,4 @@
-"""Manual release updates for the Simagic Bridge window."""
+"""Manual release updates for the HIDRelay window."""
 
 from pathlib import Path
 from queue import Empty, SimpleQueue
@@ -7,6 +7,7 @@ from threading import Thread
 from PySide6.QtCore import QTimer, Qt, Signal
 from PySide6.QtWidgets import QGroupBox, QHBoxLayout, QLabel, QMessageBox, QPushButton, QVBoxLayout
 
+from app_dirs import TRADEMARK_NOTICE
 from app_updater import UpdateError, Updater
 
 
@@ -37,6 +38,7 @@ class UpdateWidget(QGroupBox):
         layout = QVBoxLayout(self)
         layout.addWidget(self.version_label)
         layout.addWidget(self.status_label)
+        layout.addWidget(QLabel(TRADEMARK_NOTICE, wordWrap=True))
         layout.addLayout(buttons)
 
         self.timer = QTimer(self, interval=100)
@@ -46,7 +48,7 @@ class UpdateWidget(QGroupBox):
         try:
             self.updater = Updater(directory)
         except UpdateError as error:
-            self.version_label.setText("Simagic Bridge")
+            self.version_label.setText("HIDRelay")
             self.status_label.setText(str(error))
         else:
             self.version_label.setText(f"Running version {self.updater.build.version}")
@@ -99,9 +101,9 @@ class UpdateWidget(QGroupBox):
             return
         release = self.release
         answer = QMessageBox.question(
-            self, "Install Simagic Bridge update?",
+            self, "Install HIDRelay update?",
             f"Download and install version {release.version} from {self.updater.build.github_repo}?\n\n"
-            "Restart Simagic Bridge after installation. Your previous version will be kept.",
+            "Restart HIDRelay after installation. Your previous version will be kept.",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
@@ -118,7 +120,7 @@ class UpdateWidget(QGroupBox):
         if error is not None:
             self.set_status(error)
         elif operation == "install":
-            self.set_status(f"Installed version {self.release.version}. Restart Simagic Bridge to use it.")
+            self.set_status(f"Installed version {self.release.version}. Restart HIDRelay to use it.")
             self.restart_required = True
             self.release = None
         elif value is None:

@@ -1,4 +1,4 @@
-"""Apply an explicitly selected Simagic Bridge setup action with system authorization."""
+"""Apply an explicitly selected HIDRelay setup action with system authorization."""
 
 from collections.abc import Iterable
 import os
@@ -30,7 +30,7 @@ RULES = {
         "72-simagic-bridge-alpha.rules",
         "# Simagic Bridge: original Alpha-series input and force feedback\n"
         f'SUBSYSTEM=="input", KERNEL=="event[0-9]*", {_WHEEL}, TAG+="uaccess"\n'
-        f'SUBSYSTEM=="hidraw", KERNEL=="hidraw[0-9]*", {_WHEEL}, MODE="0666", TAG+="uaccess"\n',
+        f'SUBSYSTEM=="hidraw", KERNEL=="hidraw[0-9]*", {_WHEEL}, TAG+="uaccess"\n',
     ),
     "uinput": (
         "72-simagic-bridge-uinput.rules",
@@ -38,6 +38,20 @@ RULES = {
         'SUBSYSTEM=="misc", KERNEL=="uinput", TAG+="uaccess"\n',
     ),
 }
+# Exact rule files written by earlier releases (0.2.x up to 0.3.0-rc.4). The old
+# wheel rule also set MODE="0666", giving every local account raw hidraw access.
+# Setup replaces only these exact contents and still refuses any other rule.
+OUTDATED_RULES = {
+    "wheel": (
+        "# Simagic Bridge: original Alpha-series input and force feedback\n"
+        f'SUBSYSTEM=="input", KERNEL=="event[0-9]*", {_WHEEL}, TAG+="uaccess"\n'
+        f'SUBSYSTEM=="hidraw", KERNEL=="hidraw[0-9]*", {_WHEEL}, MODE="0666", TAG+="uaccess"\n',
+    ),
+    "uinput": (),
+}
+# udev reads a rule name from the first of these directories that contains it.
+EFFECTIVE_RULE_DIRECTORIES = (RULES_DIRECTORY, Path("/run/udev/rules.d"), Path("/usr/lib/udev/rules.d"))
+_MAX_RULE_BYTES = 4096
 
 
 def supports_dnf() -> bool:
@@ -74,30 +88,69 @@ def _run(program: Path, *arguments: str):
     )
 
 
-def _rule_exists(path: Path, content: bytes) -> bool:
+def _read_rule(path: Path, *, owner_checked: bool) -> bytes | None:
     try:
         descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
-        return False
+        return None
     with os.fdopen(descriptor, "rb") as rule:
         info = os.fstat(rule.fileno())
-        if (stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid()
-                and not info.st_mode & 0o022 and rule.read(len(content) + 1) == content):
-            return True
+        if not stat.S_ISREG(info.st_mode) or (
+                owner_checked and (info.st_uid != os.geteuid() or info.st_mode & 0o022)):
+            return b""
+        return rule.read(_MAX_RULE_BYTES + 1)
+
+
+def outdated_rules() -> tuple[str, ...]:
+    """Return keys whose effective udev rule is exactly one written by an earlier release."""
+    outdated = []
+    for key, (name, _) in RULES.items():
+        for directory in EFFECTIVE_RULE_DIRECTORIES:
+            try:
+                content = _read_rule(directory / name, owner_checked=False)
+            except OSError:
+                break
+            if content is None:
+                continue
+            if any(content == old.encode("ascii") for old in OUTDATED_RULES[key]):
+                outdated.append(key)
+            break
+    return tuple(outdated)
+
+
+def _rule_state(key: str, path: Path, content: bytes) -> str:
+    """Return "current", "missing" or "outdated"; refuse any other existing file."""
+    existing = _read_rule(path, owner_checked=True)
+    if existing is None:
+        return "missing"
+    if existing == content:
+        return "current"
+    if any(existing == old.encode("ascii") for old in OUTDATED_RULES.get(key, ())):
+        return "outdated"
     raise FileExistsError(f"A different rule already exists at {path}. Ask your administrator to review it.")
 
 
-def _write_rule(path: Path, content: bytes):
-    # Publish the complete file atomically without replacing any existing rule.
+def _write_rule(key: str, path: Path, content: bytes, *, replace: bool = False):
+    # Publish the complete file atomically. Only an exact outdated rule from an
+    # earlier release is replaced; any other existing rule is left alone.
     with NamedTemporaryFile(dir=path.parent, prefix=".simagic-bridge-") as pending:
         pending.write(content)
         pending.flush()
         os.fchmod(pending.fileno(), 0o644)
         os.fsync(pending.fileno())
+        if replace:
+            # The directory is root-controlled, so the file checked here is the
+            # file renamed over.
+            if _rule_state(key, path, content) == "outdated":
+                # Rename a second link so the temporary file's own cleanup still works.
+                staged = f"{pending.name}.new"
+                os.link(pending.name, staged)
+                os.replace(staged, path)
+            return
         try:
             os.link(pending.name, path)
         except FileExistsError:
-            if not _rule_exists(path, content):
+            if _rule_state(key, path, content) != "current":
                 raise
 
 
@@ -120,10 +173,14 @@ def _grant_permissions(keys):
     if udevadm is None:
         raise OSError("This system does not have the udevadm required to reload device rules.")
     _prepare_rule_directory()
-    rules = [(RULES_DIRECTORY / RULES[key][0], RULES[key][1].encode("ascii")) for key in keys]
-    new_rules = [(path, content) for path, content in rules if not _rule_exists(path, content)]
-    for path, content in new_rules:
-        _write_rule(path, content)
+    rules = [(key, RULES_DIRECTORY / RULES[key][0], RULES[key][1].encode("ascii")) for key in keys]
+    states = [_rule_state(key, path, content) for key, path, content in rules]
+    for (key, path, content), state in zip(rules, states):
+        if state == "missing":
+            _write_rule(key, path, content)
+        elif state == "outdated":
+            _write_rule(key, path, content, replace=True)
+            print(f"Replaced the outdated rule from an earlier version at {path}.")
     _run(udevadm, "control", "--reload-rules")
     if "wheel" in keys:
         print("Reconnect the SIMAGIC wheel to apply its new permissions.")

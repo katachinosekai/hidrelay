@@ -13,10 +13,15 @@ QT_QPA_PLATFORM=offscreen PYTHONPATH=app python3 -m unittest discover -s tests -
 PYTHONPATH=app python3 tests/check_probe.py
 ```
 
+After changing `app/setup_admin.py`, set `SETUP_ADMIN_SHA256` in
+`app/setup_bootstrap.py` to its new `sha256sum`; `check_setup_bootstrap`
+fails until they match. List that hash in the release notes so an
+administrator can compare it with the device access approval prompt.
+
 ## Installed Assetto Corsa launcher
 
 1. For troubleshooting or a game launched separately, run
-   `./app/assetto-corsa-ffb` from the extracted bundle in a terminal at the wheel.
+   `./app/hidrelay-bridge` from the extracted bundle in a terminal at the wheel.
 2. Open Content Manager and select the **Assetto Corsa Virtual FFB** controls
    preset. Then start Assetto Corsa normally.
 3. After leaving the race, press Ctrl+C in the bridge terminal. For normal
@@ -27,7 +32,46 @@ firmware gain on Alpha wheelbases with the matching output layout. Pass
 `--trial` for the temporary 20% firmware gain limit. Use
 `--timeout SECONDS` to override the
 30-minute timeout. Logs go to
-`~/.local/state/assetto-corsa-ffb/bridge.log` by default.
+`~/.local/state/hidrelay/bridge.log` by default. The state folder is kept at
+mode 0700 and its logs at 0600; each start tightens looser existing modes and
+skips symlinks. Bridge logs rotate at 5 MiB with three backups, and a repeated
+rejected-effect message is logged at most once every 5 seconds per effect type.
+
+If the wheel disconnects during a session, the bridge stops motor output at
+once, keeps the virtual wheel open and logs `WHEEL DISCONNECTED`. When a wheel
+reappears, the bridge re-attaches it only if its model, HID descriptor, USB
+revision, input capabilities and USB serial number (when reported) match, then
+resumes the game's current effects and logs `WHEEL RECONNECTED`. A different or
+unverifiable wheel stays detached with a `WHEEL REJECTED` message. Use
+`--reconnect-timeout SECONDS` to change the 5-minute wait, or `0` to end the
+session on disconnect.
+
+## Supported models and experimental tiers
+
+`app/device_registry.py` lists the seven wheelbase families (Alpha Mini,
+Alpha, Alpha Ultimate, EVO Sport, EVO, EVO Pro, EVO Ultra) and the eight rim
+families (FX, FX Pro, GT1, GT4, GTC, GTS, GT Neo, Neo X) by USB ID, product
+name, rim selector and control counts. Anything that does not match is shown
+as an unrecognized SIMAGIC device.
+
+- **Force feedback.** The Alpha Ultimate with its tested descriptor is the
+  verified tier. Other Alpha-series descriptors whose output reports match the
+  validated layout are experimental and need an explicit opt-in, saved per
+  descriptor: the GUI checkbox, or
+  `python3 app/wheel_probe.py --experimental-ffb on` (`off` withdraws it).
+  EVO-series bases never receive force feedback.
+- **Settings.** Untested Alpha-series models show only the fields whose
+  encoding is known for every Alpha base. After a one-time "not physically
+  tested" warning, saved per USB serial, feel settings can be written. Every
+  change to steering angle, lock, lock strength, a reversed or negative force
+  feedback strength, torque or the RF channel asks for a second confirmation
+  at the time of the change. That confirmation is never saved. Each write is
+  range-clamped, backed up first, read back, and restored automatically if the
+  wheelbase does not confirm it. `UNTESTED_WRITE_POLICY` in
+  `app/settings_gate.py` holds this choice (`feel_two_step`).
+  `HIDRELAY_UNTESTED_SETTINGS=disabled` turns untested writes off. EVO-series
+  and unrecognized devices stay read-only, and the verified Alpha Ultimate
+  keeps its tested flow.
 
 ## Logging-only probe
 
@@ -39,7 +83,7 @@ From a terminal, start the probe with:
 
 ```sh
 python3 app/wheel_probe.py --grab 2>&1 |
-  tee assetto-corsa-ffb.log
+  tee hidrelay-probe.log
 ```
 
 `--grab` directs the physical wheel's evdev input to the probe until it exits.
@@ -102,8 +146,18 @@ python3 app/wheel_probe.py --live --grab --timeout 300 \
   --log-file live-practice.log
 ```
 
-The `--live` flag enables motor output for the session. The bridge caps
-steering at 240 and damping at 60 of the wheel's 10,000 command units.
+The `--live` flag enables motor output for the session. Effects share two
+force budgets, in the wheel's 10,000 command units. The constant and sine
+blocks share a steering budget of 240. The damper, spring, friction and inertia
+blocks share a condition budget of 60. The combined force therefore stays at
+the v0.2.19 limit of 300. A sine block counts its magnitude plus its absolute
+offset. A condition block counts the larger of its coefficients and
+saturations, or nothing when both coefficients are zero. When a group's total
+exceeds its budget, every block in the group is scaled down by the same
+budget/total ratio. Reductions go out before increases, so the total never
+exceeds the budget between reports. `--steering-only` uses a single 300-unit
+steering budget. Native modes (`--dkms-force`, the saved local gain) keep the
+10,000-unit limits under firmware gain, still shared per group.
 It uses finite 50 ms pulses and sends only the newest effect parameters
 at up to 125 updates per second per effect.
 An explicit play request starts an uploaded effect. The bridge renews its
@@ -117,21 +171,71 @@ The report format follows the
 [SIMAGIC Linux driver](https://github.com/JacKeTUs/simagic-ff/blob/6fa8c4bc6e9ad09e3913630978f742785fdf6428/hid-simagic.c)
 and the Alpha Ultimate's USB descriptor.
 
+### Condition, sine and teardown effects
+
+Spring, friction and inertia use the damper's condition report on their own
+blocks (6, 7 and 9) and share the damper's condition budget, 50 ms pulses
+and watchdog.
+Negative spring, friction and inertia coefficients are sent as zero.
+
+Sine effects and firmware teardown are verified on the Alpha Ultimate
+(native trial mode: sine frequency tracked periods of 500, 200 and 100 ms;
+stop-all and release were accepted without errors). They are on by default only
+for verified wheelbases. Experimental-tier Alpha models need the experimental
+FFB opt-in for any output, and even then sine and teardown stay off unless the
+launch adds `--sine-effects` or `--teardown-commands`. The opt-in alone does not
+enable them, because it is already required for every experimental launch.
+Opt out on any wheelbase with `--no-sine-effects` or `--no-teardown-commands`.
+
+- Sine effects advertise and relay `FF_PERIODIC` sine on block 2. Magnitude
+  plus offset shares the steering budget with the constant force. The bridge
+  uses periods of at least 20 ms. The virtual wheel rejects other waveforms.
+- Teardown sends a firmware stop-all and releases each used effect block.
+  These reports go out after the per-block stops when the bridge arms and
+  exits. In native mode they also go out after the pulse expiry wait, while
+  firmware gain is still zero.
+
 ## Building a release bundle
 
-Set `SIMAGIC_RELEASE_VERSION` to a three-part version and
-`SIMAGIC_GITHUB_REPO` to the GitHub `OWNER/REPO` that owns the release.
-The local build defaults to `0.2.11` with update checks unavailable until a
+Set `HIDRELAY_RELEASE_VERSION` to a three-part version and
+`HIDRELAY_GITHUB_REPO` to the GitHub `OWNER/REPO` that owns the release.
+The older `SIMAGIC_RELEASE_VERSION` and `SIMAGIC_GITHUB_REPO` names are still
+read when the new ones are unset.
+The local build defaults to `0.3.0` with update checks unavailable until a
 release repository is configured. Build and archive the output directory's
 contents at the archive root:
 
 ```sh
-SIMAGIC_RELEASE_VERSION=0.2.0 SIMAGIC_GITHUB_REPO=OWNER/REPO sh build-gui.sh dist
-tar -C dist -czf simagic-bridge-linux-x86_64.tar.gz .
+HIDRELAY_RELEASE_VERSION=0.2.0 HIDRELAY_GITHUB_REPO=OWNER/REPO sh build-gui.sh dist
+tar -C dist -czf hidrelay-linux-x86_64.tar.gz .
 ```
 
 The updater expects a stable `v0.2.0` tag for that example and the GitHub
-SHA-256 digest on the architecture-specific archive. The wheelbase settings
+SHA-256 digest on the architecture-specific archive.
+
+### Release signing
+
+When `app/release_key.pub` exists, `build-gui.sh` copies it into the bundle.
+A bundle that pins this key only installs updates whose archive comes with a
+matching `hidrelay-linux-<arch>.tar.gz.sig` release asset. The updater
+downloads the signature (at most 16 KiB, same GitHub hosts as the archive) and
+checks it with `/usr/bin/ssh-keygen -Y verify`, principal and namespace
+`hidrelay-release`, before it extracts anything. A missing or bad signature,
+a missing `ssh-keygen`, or a signed release that no longer pins a key stops
+the update. Bundles built without the key (local builds) keep relying on the
+GitHub SHA-256 digest only. Sign and self-check each archive with the private
+key kept off the repository:
+
+```sh
+HIDRELAY_SIGNING_KEY=~/.ssh/hidrelay-release sh sign-release.sh hidrelay-linux-x86_64.tar.gz
+```
+
+Upload the resulting `.tar.gz.sig` next to the archive. If the key is lost,
+build with a new pinned key; existing installs then refuse the update and must
+be reinstalled from the new bundle: remove `~/.local/share/hidrelay/current`, then
+run `./install.sh`.
+
+The wheelbase settings
 packet format is documented by [simagic-ff's settings implementation](https://github.com/JacKeTUs/simagic-ff/blob/6fa8c4bc6e9ad09e3913630978f742785fdf6428/hid-simagic-settings.c).
 
 ## Native-range gain trial

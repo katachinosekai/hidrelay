@@ -3,6 +3,7 @@
 import argparse
 from contextlib import contextmanager
 import fcntl
+import hashlib
 from html import escape
 import os
 from pathlib import Path
@@ -12,10 +13,12 @@ import subprocess
 import sys
 import tempfile
 
-from setup_admin import DEVICE_PERMISSIONS_PACKAGE, DNF, RULES, RULES_DIRECTORY, supports_dnf, udevadm_command
+from setup_admin import (
+    DEVICE_PERMISSIONS_PACKAGE, DNF, RULES, RULES_DIRECTORY, outdated_rules, supports_dnf, udevadm_command,
+)
 
 
-TITLE = "Simagic Bridge Setup"
+TITLE = "HIDRelay Setup"
 APP_DIR = Path(__file__).resolve().parent
 PKEXEC = "/usr/bin/pkexec"
 SYSTEM_PYTHON = "/usr/bin/python3"
@@ -23,13 +26,34 @@ SYSTEM_SETUP_HELPER = Path("/usr/local/libexec/simagic-bridge-setup.py")
 RPM = Path("/usr/bin/rpm")
 CURL = "/usr/bin/curl"
 MAX_SETUP_SOURCE_BYTES = 64 * 1024
+# SHA-256 of the bundled app/setup_admin.py. check_setup_bootstrap fails when it
+# does not match, so each release pins exactly the helper it ships.
+SETUP_ADMIN_SHA256 = "c53bd55a2eca8ba943bc291b213893db21a5518405a48ce114a1c8bbbb725694"
+# Without a root-owned helper or the RPM, pkexec runs this short program from
+# argv. Polkit shows the whole command line, including the expected hash. The
+# helper source arrives on stdin from a sealed memfd; the program reads it into
+# root's own memory, checks its SHA-256 there and executes exactly those bytes,
+# so no user-writable file runs as root and nothing can change between the
+# check and the run. Limit: this hash lives in a user-writable file too, so
+# malware in the account could change both. The check stops tampering with the
+# helper alone, and an administrator can compare the hash in the prompt with
+# the published release. A root-owned helper or the RPM is the stronger path.
+VERIFY_AND_RUN = (
+    "import hashlib,sys;"
+    f"s=sys.stdin.buffer.read({MAX_SETUP_SOURCE_BYTES + 1});"
+    "h=hashlib.sha256(s).hexdigest();"
+    f"h==sys.argv[1] and len(s)<={MAX_SETUP_SOURCE_BYTES} or "
+    "sys.exit('Refusing to run the setup helper: its SHA-256 is '+h);"
+    "sys.argv[:2]=['setup_admin'];"
+    "exec(compile(s,'setup_admin','exec'),{'__name__':'__main__'})"
+)
 DEPENDENCY_NAMES = {"pyside6": "PySide6", "evdev": "python-evdev", "bubblewrap": "bubblewrap"}
 PERMISSION_MESSAGES = {
     "wheel": (
         "Allow wheel access",
         "Add a udev rule giving the active local desktop session access to the "
-        "input devices of supported physical SIMAGIC Alpha wheels. The rule also allows "
-        "all local users to access those wheels' hidraw devices.",
+        "input and hidraw devices of supported physical SIMAGIC Alpha wheels. "
+        "Other local accounts get no access.",
         "Reconnect the wheel after setup to apply the rule.",
     ),
     "uinput": (
@@ -81,7 +105,7 @@ class DesktopDialogs:
                 return qt_result
         print(message, file=sys.stderr)
         if action:
-            print("Start Simagic Bridge in a desktop session with Zenity, KDialog, or PySide6 to approve setup.",
+            print("Start HIDRelay in a desktop session with Zenity, KDialog, or PySide6 to approve setup.",
                   file=sys.stderr)
         return False
 
@@ -180,7 +204,7 @@ def setup_log():
     state_home = Path(os.environ.get("XDG_STATE_HOME", ""))
     if not state_home.is_absolute():
         state_home = Path.home() / ".local" / "state"
-    directory = state_home / "simagic-bridge"
+    directory = state_home / "hidrelay"
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     return tempfile.NamedTemporaryFile(mode="wb", dir=directory, prefix="setup-", suffix=".log", delete=False)
 
@@ -211,7 +235,7 @@ def permissions_package_installed():
 
 
 def permissions_release_url():
-    from app_updater import UpdateError, read_build
+    from app_updater import UpdateError, canonical_repository, read_build
 
     try:
         build = read_build(APP_DIR.parent)
@@ -219,7 +243,7 @@ def permissions_release_url():
         return None
     if not build.github_repo:
         return None
-    return (f"https://github.com/{build.github_repo}/releases/download/v{build.version}/"
+    return (f"https://github.com/{canonical_repository(build.github_repo)}/releases/download/v{build.version}/"
             f"{DEVICE_PERMISSIONS_PACKAGE}.noarch.rpm")
 
 
@@ -271,6 +295,8 @@ def permissions_source_snapshot():
         snapshot = source.read(MAX_SETUP_SOURCE_BYTES + 1)
     if not snapshot or len(snapshot) > MAX_SETUP_SOURCE_BYTES:
         raise OSError("The bundled setup helper is empty or too large.")
+    if hashlib.sha256(snapshot).hexdigest() != SETUP_ADMIN_SHA256:
+        raise OSError("The bundled setup helper does not match this HIDRelay release. Reinstall HIDRelay.")
     return snapshot
 
 
@@ -308,11 +334,18 @@ def run_setup(action, keys, dialogs, *, snapshot=None):
             setup_command = [str(DNF), "--setopt=localpkg_gpgcheck=1", "--setopt=gpgcheck=1",
                              "--setopt=*.gpgcheck=1", "--assumeyes", "install", keys[0]]
         elif action == "permissions" and valid_permission_keys(keys):
-            if snapshot is None and not trusted_setup_helper():
-                log.write(b"The system-installed setup helper is missing or has unsafe ownership or permissions.\n")
+            if snapshot is None:
+                if not trusted_setup_helper():
+                    log.write(b"The system-installed setup helper is missing or has unsafe ownership "
+                              b"or permissions.\n")
+                    return 127, log_path
+                setup_command = [SYSTEM_PYTHON, "-I", "-S", str(SYSTEM_SETUP_HELPER), action, *keys]
+            elif hashlib.sha256(snapshot).hexdigest() != SETUP_ADMIN_SHA256:
+                log.write(b"The bundled setup helper does not match this HIDRelay release.\n")
                 return 127, log_path
-            script = "-" if snapshot is not None else str(SYSTEM_SETUP_HELPER)
-            setup_command = [SYSTEM_PYTHON, "-I", "-S", script, action, *keys]
+            else:
+                setup_command = [SYSTEM_PYTHON, "-I", "-S", "-c", VERIFY_AND_RUN, SETUP_ADMIN_SHA256,
+                                 action, *keys]
         else:
             log.write(b"Invalid system setup action or selection.\n")
             return 127, log_path
@@ -334,7 +367,7 @@ def run_setup(action, keys, dialogs, *, snapshot=None):
                 return 127, log_path
 
 
-def request_setup(dialogs, action, keys, message, label, success):
+def request_setup(dialogs, action, keys, message, label, success, *, retry=True):
     keys = tuple(keys)
     options = {}
     program = DNF if action in ("packages", "permissions-rpm") else SYSTEM_PYTHON
@@ -360,6 +393,10 @@ def request_setup(dialogs, action, keys, message, label, success):
         files = "\n".join(str(RULES_DIRECTORY / RULES[key][0]) for key in keys)
         message = (f"{message}\n\nThis action installs the following rules and reloads udev rules.\n"
                    f"{files}\n\nPolkit may identify the setup helper as {SYSTEM_PYTHON}.")
+        if "snapshot" in options:
+            message += ("\n\nThe administrator prompt runs the bundled setup helper only if its SHA-256 is "
+                        f"{SETUP_ADMIN_SHA256}. An administrator can compare this with app/setup_admin.py "
+                        "from a trusted copy of this release.")
     if not dialogs.confirm(f"{message}\n\n{AUTHORIZATION_TEXT}", label):
         return False
 
@@ -378,6 +415,9 @@ def request_setup(dialogs, action, keys, message, label, success):
                 f"See the README for manual setup.\n\nLog: {log_path}"
             )
             return False
+        if not retry:
+            dialogs.inform(f"System setup failed (exit status {result}).\n\nLog: {log_path}")
+            return None
         if not dialogs.confirm(
             f"System setup failed (exit status {result}).\n\nLog: {log_path}\n\n"
             "Retrying requires administrator approval.",
@@ -398,18 +438,24 @@ def setup_device_access(permissions, dialogs):
         dialogs.inform("Set up device permissions from the Linux host desktop. "
                        "See the README for manual device setup.")
         return
-    if permissions_package_installed():
+    outdated = outdated_rules()
+    if permissions_package_installed() and not outdated:
         dialogs.inform(f"The device permissions package is already installed. {DEVICE_RECONNECT}")
         return
+    update = ("Replace the udev rule from an earlier HIDRelay version, which let every local account "
+              "access the wheel's hidraw device.\n\n" if outdated else "")
     source = permissions_package_source()
     if source:
-        message = ("Install the signed Simagic Bridge device permissions package. "
+        message = (f"{update}Install the HIDRelay device permissions package. "
                    "It adds two udev rules for the active local desktop session.\n\n"
                    + "\n\n".join(info[1] for info in PERMISSION_MESSAGES.values()))
-        request_setup(dialogs, "permissions-rpm", (source,), message,
-                      "Install device permissions", DEVICE_RECONNECT)
-        return
-    message = "\n\n".join(PERMISSION_MESSAGES[key][1] for key in permissions)
+        result = request_setup(dialogs, "permissions-rpm", (source,), message,
+                               "Install device permissions", DEVICE_RECONNECT, retry=False)
+        if result is not None:
+            return
+        # The package failed to install (for example an unsigned package refused by dnf's
+        # signature check): offer the direct udev rule setup instead of retrying the package.
+    message = update + "\n\n".join(PERMISSION_MESSAGES[key][1] for key in permissions)
     request_setup(dialogs, "permissions", permissions, message, "Set up device access", DEVICE_RECONNECT)
 
 
@@ -435,7 +481,7 @@ def prepare_desktop(status, dialogs):
         if status.missing:
             dialogs.inform(
                 f"Requirements still missing: {dependency_summary(status)}.\n\n"
-                "See the setup log and README before starting Simagic Bridge again."
+                "See the setup log and README before starting HIDRelay again."
             )
             return False
 
@@ -446,14 +492,14 @@ def prepare_desktop(status, dialogs):
     messages = list(status.notices)
     if pending:
         messages.append(f"Still unavailable: {', '.join(pending)}.")
-        messages.append("You can open Simagic Bridge to configure it. Follow the README to enable the affected devices.")
+        messages.append("You can open HIDRelay to configure it. Follow the README to enable the affected devices.")
     if messages:
         dialogs.inform("\n\n".join(messages))
     return True
 
 
 def launch_gui(args):
-    os.execv(sys.executable, [sys.executable, str(APP_DIR / "simagic_ffb_gui.py"), *args])
+    os.execv(sys.executable, [sys.executable, str(APP_DIR / "hidrelay_gui.py"), *args])
 
 
 def main(argv=None):
@@ -485,4 +531,7 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
+    from app_dirs import migrate_quietly
+
+    migrate_quietly()
     sys.exit(main())

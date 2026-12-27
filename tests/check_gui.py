@@ -10,9 +10,9 @@ import unittest
 from unittest.mock import patch
 
 from PySide6.QtCore import QProcess, Qt
-from PySide6.QtWidgets import QApplication, QLabel, QTabWidget
+from PySide6.QtWidgets import QApplication, QLabel, QMessageBox, QTabWidget
 
-from simagic_ffb_gui import BridgeWindow, IDENTIFICATION_ERROR, main, steam_command
+from hidrelay_gui import BridgeWindow, IDENTIFICATION_ERROR, bridge_log_status, main, steam_command
 from setup_requirements import WheelConnection
 
 
@@ -37,7 +37,8 @@ class BridgeWindowTest(unittest.TestCase):
         self.report = {
             "model": "Alpha Mini", "usb_id": "0483:0522", "usb_revision": "0210",
             "descriptor_sha256": "a" * 64, "verified": False, "output_matches": True,
-            "trial_allowed": True,
+            "trial_allowed": True, "family": "alpha_mini", "ffb_tier": "experimental",
+            "ffb_reason": "Untested descriptor.",
         }
         self.write_probe(self.report)
         self.runner = Path(directory.name) / "runner's path"
@@ -119,10 +120,14 @@ class BridgeWindowTest(unittest.TestCase):
         self.assertEqual(shlex.split(command),
                          ["PROTON_LOG=1", str(runner), "--virtual-identity", "--balanced", "--", "%command%"])
 
-    def test_rpm_launch_options_are_opt_in_with_optional_fallback_redline(self):
+    def test_rpm_launch_options_default_to_automatic_with_optional_fallback_redline(self):
         game = self.window.gts_rpm_game
         redline = self.window.gts_max_rpm
-        self.assertFalse(redline.isEnabled())
+        self.assertEqual(game.itemText(0), "Automatic (detect game)")
+        self.assertEqual(game.currentIndex(), 0)
+        self.assertEqual(game.itemText(1), "Off")
+        self.assertTrue(redline.isEnabled())
+        self.assertIn("Steam", self.window.rpm_help.accessibleDescription())
         rpm_label = next(label for label in self.window.findChildren(QLabel) if label.buddy() == game)
         self.assertIn("telemetry", self.window.rpm_help.accessibleDescription())
         self.assertIn("redline is unavailable", self.window.redline_help.accessibleDescription())
@@ -143,17 +148,37 @@ class BridgeWindowTest(unittest.TestCase):
         self.assertEqual(shlex.split(self.app.clipboard().text()),
                          prefix + ["--gts-rpm", "ac", "--gts-max-rpm", "7800"] + command)
 
+        redline.setValue(0)
         game.setCurrentIndex(0)
-        self.assertFalse(redline.isEnabled())
+        self.assertTrue(redline.isEnabled())
         self.assertEqual(shlex.split(self.window.command.text()), prefix + command)
+        redline.setValue(7800)
+        self.assertEqual(shlex.split(self.window.command.text()),
+                         prefix + ["--gts-max-rpm", "7800"] + command)
 
-    def test_gts_lighting_tab_starts_reading_on_selection(self):
-        lighting = self.window.gts_lighting
+        game.setCurrentIndex(game.findData("off"))
+        self.assertFalse(redline.isEnabled())
+        self.assertEqual(shlex.split(self.window.command.text()), prefix + ["--no-gts-rpm"] + command)
+
+    def test_one_lighting_tab_starts_monitor_and_reads_once_a_gts_is_seen(self):
         tabs = self.window.findChild(QTabWidget)
-        with patch("gts_lighting.read_lighting", side_effect=ValueError("test wheel unavailable")) as read:
-            read.assert_not_called()
-            tabs.setCurrentWidget(lighting)
-            self.wait_for(lambda: not lighting.busy)
+        names = [tabs.tabText(index) for index in range(tabs.count())]
+        self.assertIn("Lighting", names)
+        for old in ("Rim Diagram", "GTS Lighting", "Rim"):
+            self.assertNotIn(old, names)
+        rim, lighting = self.window.rim, self.window.gts_lighting
+        self.assertIs(lighting, rim.lighting)
+        report = bytearray(39)
+        report[0], report[28] = 1, 5      # simulated GTS input report
+        with patch("rim_diagram_widget.open_wheel_input", side_effect=ValueError("test wheel unavailable")) as opened, \
+                patch("gts_lighting.read_lighting", side_effect=ValueError("test wheel unavailable")) as read:
+            opened.assert_not_called()
+            tabs.setCurrentWidget(rim)
+            opened.assert_called_once_with()
+            self.assertIn("test wheel unavailable", rim.rim_label.text())
+            read.assert_not_called()                  # fail closed until the rim is known
+            rim.feed_report(bytes(report))
+            self.wait_for(lambda: read.called and not lighting.busy)
         read.assert_called_once_with()
         self.assertIn("test wheel unavailable", lighting.status.text())
 
@@ -164,6 +189,8 @@ class BridgeWindowTest(unittest.TestCase):
         self.wait_for(lambda: self.window.status.text() == "Ready")
         log = self.window.log.toPlainText().splitlines()
         self.assertEqual(log[-2], "--gui-session --live --grab --timeout 0 --dkms-force --native-identity")
+        self.assertNotIn("--no-sine-effects", log[-2])
+        self.assertNotIn("--no-teardown-commands", log[-2])
         self.assertFalse(self.window.wheel.isEnabled())
         self.window.stop_button.click()
         self.wait_for(lambda: self.window.status.text() == "Stopped")
@@ -181,6 +208,31 @@ class BridgeWindowTest(unittest.TestCase):
         self.assertEqual(self.window.status.text(), "Stopped")
         self.assertEqual(self.window.log.toPlainText().splitlines().count("STOP"), 2)
 
+    def test_bridge_status_follows_wheel_disconnect_and_reconnect(self):
+        self.probe.write_text(
+            "import sys, time\n"
+            "log = lambda text: (print('2026-12-26 12:00:00,000 ' + text, file=sys.stderr, flush=True), time.sleep(0.3))\n"
+            "log('READY name=Test Wheel')\n"
+            "log('WHEEL DISCONNECTED: The physical wheel disconnected. Motor output stopped')\n"
+            "log('WHEEL REJECTED: Connected wheel has a different USB serial number. Staying detached')\n"
+            "log('WHEEL RECONNECTED after 4.0 s: identity verified; motor output resumed.')\n"
+            "assert sys.stdin.read() == ''\n",
+            encoding="utf-8",
+        )
+        self.window.start_button.click()
+        self.wait_for(lambda: self.window.status.text().startswith("Wheel disconnected. Motor output stopped"))
+        self.assertTrue(self.window.stop_button.isEnabled())
+        self.wait_for(lambda: "different or unverified" in self.window.status.text())
+        self.wait_for(lambda: self.window.status.text() == "Ready")
+        self.assertIn("WHEEL RECONNECTED", self.window.log.toPlainText())
+        self.window.stop_button.click()
+        self.wait_for(lambda: self.window.status.text() == "Stopped")
+
+    def test_bridge_log_status_ignores_unrelated_lines(self):
+        self.assertIsNone(bridge_log_status("2026-12-26 12:00:00,000 Live motor output enabled."))
+        self.assertIsNone(bridge_log_status("WHEEL DISCONNECTED without a timestamp prefix"))
+        self.assertEqual(bridge_log_status("t READY name=x"), "Ready")
+
     def test_bridge_error_preserves_output_and_allows_retry(self):
         self.probe.write_text("raise SystemExit('wheel unavailable')\n", encoding="utf-8")
         self.window.start_button.click()
@@ -195,7 +247,7 @@ class BridgeWindowTest(unittest.TestCase):
         self.window.check_button.click()
         self.assertFalse(self.window.start_button.isEnabled())
         self.wait_for(lambda: self.window.copy_report_button.isEnabled())
-        self.assertEqual(self.window.wheel_status.text(), "Alpha Mini. Compatible output layout. Full force feedback available.")
+        self.assertEqual(self.window.wheel_status.text(), "Alpha Mini. Experimental: output layout validated, not physically tested.")
         self.window.copy_report_button.click()
         self.assertEqual(json.loads(self.app.clipboard().text()), self.report)
         self.assertEqual(self.window.bridge.state(), QProcess.ProcessState.NotRunning)
@@ -204,8 +256,8 @@ class BridgeWindowTest(unittest.TestCase):
     def test_startup_checks_once_without_a_wheel_and_allows_retry(self):
         self.write_probe({"error": IDENTIFICATION_ERROR}, exit_code=1)
         with patch("wheelbase_settings.read_settings") as read, \
-                patch("simagic_ffb_gui.QApplication") as app, \
-                patch("simagic_ffb_gui.BridgeWindow", return_value=self.window), \
+                patch("hidrelay_gui.QApplication") as app, \
+                patch("hidrelay_gui.BridgeWindow", return_value=self.window), \
                 patch.object(self.window, "check_wheel", wraps=self.window.check_wheel) as check:
             app.return_value.exec.side_effect = lambda: self.wait_for(
                 lambda: self.window.wheel_status.text() == "Wheel could not be identified")
@@ -221,14 +273,14 @@ class BridgeWindowTest(unittest.TestCase):
         self.assertEqual(self.window.bridge.state(), QProcess.ProcessState.NotRunning)
 
     def test_startup_reads_verified_wheel_settings_once(self):
-        report = dict(self.report, model="Alpha Ultimate", verified=True)
+        report = dict(self.report, model="Alpha Ultimate", verified=True, family="alpha_ultimate", ffb_tier="verified")
         self.write_probe(report)
         settings = SimpleNamespace(model=report["model"], firmware="v195", values={"max_angle": 900})
         page = self.window.wheelbase_settings
         with patch("wheelbase_settings.read_settings", return_value=settings) as read, \
                 patch("wheelbase_settings.apply_settings") as apply, \
-                patch("simagic_ffb_gui.QApplication") as app, \
-                patch("simagic_ffb_gui.BridgeWindow", return_value=self.window):
+                patch("hidrelay_gui.QApplication") as app, \
+                patch("hidrelay_gui.BridgeWindow", return_value=self.window):
             app.return_value.exec.side_effect = lambda: self.wait_for(lambda: page.firmware.text() == "v195")
             main(["--probe", str(self.probe), "--runner", str(self.runner)])
             self.assertEqual(page.inputs["max_angle"].value(), 900)
@@ -237,8 +289,14 @@ class BridgeWindowTest(unittest.TestCase):
             apply.assert_not_called()
         self.assertEqual(self.window.bridge.state(), QProcess.ProcessState.NotRunning)
 
+    def allow_experimental(self):
+        with patch("hidrelay_gui.QMessageBox.warning", return_value=QMessageBox.StandardButton.Yes):
+            self.window.experimental_ffb.click()
+        self.assertTrue(self.window.experimental_ffb.isChecked())
+
     def test_compatible_alpha_defaults_to_full_force_in_gui_and_steam(self):
         self.check_wheel()
+        self.allow_experimental()
         self.assertIsNone(self.window.force.currentData())
         self.assertEqual(self.window.force.count(), 2)
         self.assertEqual(shlex.split(self.window.command.text()),
@@ -271,7 +329,7 @@ class BridgeWindowTest(unittest.TestCase):
         self.assertEqual(self.window.force.findData("--balanced"), -1)
 
     def test_wheel_check_blocks_compatibility_on_output_layout_mismatch(self):
-        self.write_probe(dict(self.report, output_matches=False, trial_allowed=False), exit_code=1)
+        self.write_probe(dict(self.report, output_matches=False, trial_allowed=False, ffb_tier="unavailable"), exit_code=1)
         self.window.check_button.click()
         self.wait_for(lambda: self.window.copy_report_button.isEnabled())
         self.assertEqual(self.window.wheel_status.text(),
@@ -279,7 +337,7 @@ class BridgeWindowTest(unittest.TestCase):
         self.assertFalse(self.window.start_button.isEnabled())
         self.assertEqual(self.window.bridge.state(), QProcess.ProcessState.NotRunning)
 
-        self.write_probe(dict(self.report, model="Alpha Ultimate", verified=True))
+        self.write_probe(dict(self.report, model="Alpha Ultimate", verified=True, family="alpha_ultimate", ffb_tier="verified"))
         self.window.check_button.click()
         self.wait_for(lambda: self.window.start_button.isEnabled())
         self.assertEqual(self.window.wheel_status.text(), "Alpha Ultimate. Verified compatibility.")
@@ -297,7 +355,7 @@ class BridgeWindowTest(unittest.TestCase):
         self.write_probe(self.report)
         self.window.check_button.click()
         self.wait_for(lambda: self.window.copy_report_button.isEnabled())
-        self.assertEqual(self.window.wheel_status.text(), "Alpha Mini. Compatible output layout. Full force feedback available.")
+        self.assertEqual(self.window.wheel_status.text(), "Alpha Mini. Experimental: output layout validated, not physically tested.")
 
     def test_wheel_identification_error_is_shareable(self):
         self.write_probe({"error": IDENTIFICATION_ERROR}, exit_code=1)
@@ -316,8 +374,8 @@ class BridgeWindowTest(unittest.TestCase):
         settings._show_snapshot(snapshot)
         settings.inputs["max_angle"].setValue(920)
         with (
-            patch("simagic_ffb_gui.wheel_connection", return_value=initial) as observe,
-            patch("simagic_ffb_gui.bridge_lock_held", return_value=False),
+            patch("hidrelay_gui.wheel_connection", return_value=initial) as observe,
+            patch("hidrelay_gui.bridge_lock_held", return_value=False),
             patch.object(settings, "refresh") as refresh_settings,
         ):
             self.window.start_wheel_monitor()
@@ -345,8 +403,8 @@ class BridgeWindowTest(unittest.TestCase):
     def test_automatic_refresh_defers_until_external_bridge_releases_wheel(self):
         connected = WheelConnection(((Path("/sys/devices/usb/wheel"), ("Alpha Mini", 10)),))
         with (
-            patch("simagic_ffb_gui.wheel_connection", return_value=WheelConnection(())) as observe,
-            patch("simagic_ffb_gui.bridge_lock_held", return_value=True) as held,
+            patch("hidrelay_gui.wheel_connection", return_value=WheelConnection(())) as observe,
+            patch("hidrelay_gui.bridge_lock_held", return_value=True) as held,
             patch.object(self.window, "check_wheel") as check,
         ):
             self.window.start_wheel_monitor()
@@ -363,8 +421,8 @@ class BridgeWindowTest(unittest.TestCase):
     def test_automatic_refresh_waits_for_input_device_nodes(self):
         devices = ((Path("/sys/devices/usb/wheel"), ("Alpha Mini", 10)),)
         with (
-            patch("simagic_ffb_gui.wheel_connection", return_value=WheelConnection(())) as observe,
-            patch("simagic_ffb_gui.bridge_lock_held", return_value=False),
+            patch("hidrelay_gui.wheel_connection", return_value=WheelConnection(())) as observe,
+            patch("hidrelay_gui.bridge_lock_held", return_value=False),
             patch.object(self.window, "check_wheel") as check,
         ):
             self.window.start_wheel_monitor()
@@ -381,12 +439,13 @@ class BridgeWindowTest(unittest.TestCase):
     def test_automatic_refresh_updates_permission_and_disconnect_status(self):
         devices = ((Path("/sys/devices/usb/wheel"), ("Alpha Mini", 10)),)
         with (
-            patch("simagic_ffb_gui.wheel_connection", return_value=WheelConnection(devices)) as observe,
-            patch("simagic_ffb_gui.bridge_lock_held", return_value=False),
+            patch("hidrelay_gui.wheel_connection", return_value=WheelConnection(devices)) as observe,
+            patch("hidrelay_gui.bridge_lock_held", return_value=False),
         ):
             self.window.start_wheel_monitor()
             self.window.wheel_monitor.stop()
             self.check_wheel()
+            self.allow_experimental()
             for permissions in (("uinput",), ()):
                 observe.return_value = WheelConnection(devices, permissions)
                 self.window.poll_wheel()
@@ -394,9 +453,61 @@ class BridgeWindowTest(unittest.TestCase):
                 self.wait_for(lambda: self.window.copy_report_button.isEnabled())
                 self.assertEqual(self.window.start_button.isEnabled(), not permissions)
             observe.return_value = WheelConnection(())
-            self.window.poll_wheel()
-            self.window.poll_wheel()
+            with patch("hidrelay_gui.scan_usb", return_value=[]):
+                self.window.poll_wheel()
+                self.window.poll_wheel()
         self.assertEqual(self.window.wheel_status.text(), "No supported SIMAGIC wheel connected.")
+        self.assertFalse(self.window.start_button.isEnabled())
+
+    def test_monitor_names_a_connected_evo_base_without_running_the_probe(self):
+        evo = SimpleNamespace(kind="base", family_key="evo_ultra", ffb_reason="EVO-series bases differ.",
+                              public=lambda: {"kind": "base", "name": "EVO Ultra", "ffb_reason": "EVO-series bases differ."})
+        with (patch("hidrelay_gui.wheel_connection", return_value=WheelConnection(())),
+              patch("hidrelay_gui.bridge_lock_held", return_value=False),
+              patch("hidrelay_gui.scan_usb", return_value=[evo])):
+            self.window.start_wheel_monitor()
+            self.window.wheel_monitor.stop()
+            self.window._checked_connection = None
+            self.window.poll_wheel()
+        self.assertEqual(self.window.wheel_status.text(), "SIMAGIC EVO Ultra. Force feedback unavailable.")
+        self.assertFalse(self.window.start_button.isEnabled())
+        self.assertEqual(self.window.wheel_check.state(), QProcess.ProcessState.NotRunning)
+
+    def test_experimental_tier_needs_confirmed_opt_in_saved_per_descriptor(self):
+        self.check_wheel()
+        self.assertTrue(self.window.experimental_ffb.isVisible())
+        self.assertFalse(self.window.start_button.isEnabled())
+        with patch("hidrelay_gui.QMessageBox.warning", return_value=QMessageBox.StandardButton.No):
+            self.window.experimental_ffb.click()
+        self.assertFalse(self.window.experimental_ffb.isChecked())
+        self.assertFalse(self.window.start_button.isEnabled())
+        self.allow_experimental()
+        self.assertTrue(self.window.start_button.isEnabled())
+        self.check_wheel()
+        self.assertTrue(self.window.experimental_ffb.isChecked())
+        self.write_probe(dict(self.report, descriptor_sha256="b" * 64))
+        self.check_wheel()
+        self.assertFalse(self.window.experimental_ffb.isChecked())
+        self.assertFalse(self.window.start_button.isEnabled())
+        self.write_probe(dict(self.report, model="Alpha Ultimate", verified=True, ffb_tier="verified"))
+        self.check_wheel()
+        self.assertFalse(self.window.experimental_ffb.isVisible())
+        self.assertTrue(self.window.start_button.isEnabled())
+
+    def test_evo_and_unknown_devices_are_named_without_force_feedback(self):
+        evo = {"kind": "base", "name": "EVO Pro", "family": "evo_pro", "usb_id": "3670:0501",
+               "ffb_reason": "EVO-series bases use a different protocol."}
+        self.write_probe({"error": IDENTIFICATION_ERROR, "recognized": [evo]}, exit_code=1)
+        self.window.check_button.click()
+        self.wait_for(lambda: self.window.copy_report_button.isEnabled())
+        self.assertEqual(self.window.wheel_status.text(), "SIMAGIC EVO Pro. Force feedback unavailable.")
+        self.assertIn("different protocol", self.window.wheel_status.toolTip())
+        self.assertFalse(self.window.start_button.isEnabled())
+        self.assertFalse(self.window.experimental_ffb.isVisible())
+        unknown = {"kind": "unknown", "name": "unrecognized SIMAGIC device", "usb_id": "3670:0999"}
+        self.write_probe({"error": IDENTIFICATION_ERROR, "recognized": [unknown]}, exit_code=1)
+        self.window.check_button.click()
+        self.wait_for(lambda: self.window.wheel_status.text().startswith("Unrecognized"))
         self.assertFalse(self.window.start_button.isEnabled())
 
     def test_close_cancels_in_progress_wheel_check(self):

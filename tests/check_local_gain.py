@@ -15,7 +15,7 @@ class LocalGainTests(unittest.TestCase):
     def setUp(self):
         config = self.enterContext(tempfile.TemporaryDirectory())
         self.enterContext(patch.dict(os.environ, {"XDG_CONFIG_HOME": config}))
-        self.directory = Path(config) / "assetto-corsa-ffb" / "alpha-local-gain"
+        self.directory = Path(config) / "hidrelay" / "alpha-local-gain"
         self.report = {
             "model": "Alpha Mini",
             "usb_id": "0483:0522",

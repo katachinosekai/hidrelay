@@ -69,17 +69,57 @@ class WheelVisibilityTest(unittest.TestCase):
         self.add_node(nested, "bus/usb/001/009")
         (nested / "idVendor").write_text("1234\n")
         (nested / "idProduct").write_text("5678\n")
+        for name in ("hidraw2", "bus/usb/001/003", "usb/hiddev1", "shm/steam"):
+            (self.dev / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.dev / name).touch()
+        (self.dev / "char").mkdir()
+        (self.dev / "fd").symlink_to("/proc/self/fd")
+        (self.dev / "log").symlink_to("/run/systemd/journal/dev-log")
         args = visibility.hidden_game_command(command, self.profile)
-        mounts = [value for node in nodes for value in ("--ro-bind", "/dev/null", str(node))]
-        self.assertEqual(
-            args,
-            [str(self.bwrap), "--bind", "/", "/", "--dev-bind", "/dev", "/dev",
-             *mounts, "--", *command],
-        )
+        self.assertEqual(args[:6], [str(self.bwrap), "--bind", "/", "/", "--dev", str(self.dev)])
+        self.assertEqual(args[-len(command) - 1:], ["--", *command])
+        sandbox = args[:-len(command) - 1]
+        self.assertNotIn("--dev-bind", sandbox)
+        masks = [value for node in nodes[2:] for value in ("--ro-bind", "/dev/null", str(node))]
+        self.assertEqual(sandbox[-len(masks):], masks)
+        for wheel_node in nodes[:2]:
+            self.assertNotIn(str(wheel_node), sandbox)
+        for name in ("hidraw2", "bus/usb/001/003", "usb/hiddev1", "input", "shm", "char"):
+            path = str(self.dev / name)
+            self.assertIn(["--dev-bind-try", path, path],
+                          [sandbox[index:index + 3] for index in range(len(sandbox))])
+        self.assertIn(["--symlink", "/run/systemd/journal/dev-log", str(self.dev / "log")],
+                      [sandbox[index:index + 3] for index in range(len(sandbox))])
+        self.assertNotIn(str(self.dev / "fd"), sandbox)
+        self.assertIn(str(self.dev / "bus/usb/001/009"), sandbox)
+
+    def test_raw_nodes_created_after_launch_stay_out_of_the_game(self):
+        self.add_wheel_nodes()
+        (self.dev / "usb").mkdir()
+        args = visibility.hidden_game_command(["game"], self.profile)
+        # A reconnected wheel gets fresh nodes; a bind of a parent directory
+        # would show them to the running game.
+        sources = {args[index + 1] for index, value in enumerate(args)
+                   if value in ("--bind", "--dev-bind", "--dev-bind-try")}
+        for live in ("", "bus", "bus/usb", "bus/usb/001", "usb"):
+            self.assertNotIn(str(self.dev / live) if live else str(self.dev), sources)
+        self.assertEqual(sources, {"/", str(self.dev / "input")})
+        self.assertIn(["--dir", str(self.dev / "bus/usb/001")],
+                      [args[index:index + 2] for index in range(len(args))])
+
+    def test_masks_the_wheel_hiddev_node(self):
+        nodes = self.add_wheel_nodes()
+        hiddev = self.add_node(self.interface / "usbmisc/hiddev0", "usb/hiddev0")
+        args = visibility.hidden_game_command(["game"], self.profile)
+        self.assertNotIn(str(hiddev), args)
+        self.assertEqual(args.count("--ro-bind"), 1)
+        self.assertIn(str(nodes[2]), args)
 
     def test_accepts_a_wheel_without_legacy_joystick_node(self):
         self.add_wheel_nodes()
-        self.assertEqual(visibility.hidden_game_command(["game"], self.profile).count("--ro-bind"), 3)
+        args = visibility.hidden_game_command(["game"], self.profile)
+        self.assertEqual(args.count("--ro-bind"), 1)
+        self.assertEqual(args[-5:], ["--ro-bind", "/dev/null", str(self.profile.event_path), "--", "game"])
 
     def test_rejects_missing_wheel(self):
         self.wheel.rename(self.wheel.with_name("disconnected"))
@@ -120,6 +160,15 @@ class WheelVisibilityTest(unittest.TestCase):
         with patch.object(visibility, "_wheel_nodes", side_effect=reconnect):
             with self.assertRaisesRegex(ValueError, "changed during device discovery"):
                 visibility.hidden_game_command(["game"], self.profile)
+
+    def test_masking_ends_when_the_wheel_is_replaced_or_gone(self):
+        self.assertTrue(visibility.masking_intact(self.profile))
+        (self.usb / "1-1").unlink()
+        self.wheel.rename(self.wheel.with_name("disconnected"))
+        self.assertFalse(visibility.masking_intact(self.profile))
+        self.add_usb("1-1", "0483", "0522", "SIMAGIC Alpha Mini")
+        self.profile.usb_path = self.usb / "1-1"
+        self.assertFalse(visibility.masking_intact(self.profile))
 
     def test_rejects_missing_bubblewrap(self):
         self.bwrap.unlink()

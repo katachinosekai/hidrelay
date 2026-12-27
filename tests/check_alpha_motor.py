@@ -14,6 +14,7 @@ from unittest.mock import patch
 from evdev import ecodes as e, ff
 
 from check_motor import SimulatedHid
+from device_consent import set_experimental_ffb
 from local_gain import set_local_gain
 from motor import LIVE_STEERING_LIMIT, HidOutput, Motor, output_profile
 from wheel_probe import compatibility_report
@@ -25,7 +26,15 @@ RAW = Path("/dev/hidraw123")
 USB = ("/sys/devices/example", 123)
 LOCAL_PROFILE = dict(model="Alpha Mini", usb_id="0483:0522", usb_revision="0210",
                      descriptor_sha256="a" * 64, verified=False, trial_allowed=True,
-                     output_matches=True)
+                     output_matches=True, ffb_tier="experimental")
+
+
+def experimental_profile(**overrides):
+    values = dict(verified=False, trial_allowed=True, output_matches=True, experimental=True,
+                  raw_path=RAW, ffb=SimpleNamespace(tier="experimental", reason="Untested descriptor."),
+                  diagnostics=lambda: LOCAL_PROFILE)
+    values.update(overrides)
+    return SimpleNamespace(**values)
 
 
 class AlphaTrialTest(unittest.TestCase):
@@ -53,8 +62,13 @@ class AlphaTrialTest(unittest.TestCase):
                          [b"\x0a\x01\x03", b"\x0a\x05\x03"])
 
     def test_compatible_profile_can_use_native_or_legacy_trial_output(self):
-        profile = SimpleNamespace(verified=False, trial_allowed=True, raw_path=RAW)
-        with patch("motor.select_wheel", return_value=profile):
+        profile = experimental_profile()
+        with (tempfile.TemporaryDirectory() as config,
+              patch.dict(os.environ, {"XDG_CONFIG_HOME": config}),
+              patch("motor.select_wheel", return_value=profile)):
+            with self.assertRaisesRegex(ValueError, "experimental"):
+                output_profile(EVENT, alpha_trial=True)
+            set_experimental_ffb(LOCAL_PROFILE, True)
             self.assertIs(output_profile(EVENT, alpha_trial=True), profile)
             self.assertIs(output_profile(EVENT, alpha_trial=False, native=True), profile)
             with patch("motor.os.open") as open_raw, self.assertRaisesRegex(ValueError, "ineligible"):
@@ -69,8 +83,41 @@ class AlphaTrialTest(unittest.TestCase):
                     HidOutput(EVENT, expected_usb=USB, **options)
         open_raw.assert_not_called()
 
+    def test_condition_effect_output_needs_the_opt_in_in_every_mode(self):
+        # HidOutput is the only hidraw writer, so spring, friction, inertia and
+        # damper effects inherit this gate.
+        profile = experimental_profile()
+        real_open = os.open
+        raw_opens = []
+
+        def guarded_open(path, *args, **kwargs):
+            if Path(path) == RAW:
+                raw_opens.append(path)
+                raise AssertionError("raw output opened")
+            return real_open(path, *args, **kwargs)
+
+        with (tempfile.TemporaryDirectory() as config,
+              patch.dict(os.environ, {"XDG_CONFIG_HOME": config}),
+              patch("motor.select_wheel", return_value=profile),
+              patch("motor.os.open", side_effect=guarded_open)):
+            set_local_gain(LOCAL_PROFILE, True)
+            for options in ({"alpha_trial": True}, {"native": True}, {"local_gain": True}):
+                with self.subTest(options=options), self.assertRaisesRegex(ValueError, "experimental"):
+                    HidOutput(EVENT, expected_usb=USB, **options)
+        self.assertEqual(raw_opens, [])
+
+    def test_unavailable_and_evo_tiers_never_open_output(self):
+        for tier in ("unavailable",):
+            profile = experimental_profile(experimental=False, output_matches=False, trial_allowed=False,
+                                           ffb=SimpleNamespace(tier=tier, reason="No."))
+            with (patch("motor.select_wheel", return_value=profile), patch("motor.os.open") as open_raw):
+                for options in ({"alpha_trial": True}, {"native": True}, {}):
+                    with self.assertRaises(ValueError):
+                        HidOutput(EVENT, expected_usb=USB, **options)
+            open_raw.assert_not_called()
+
     def test_changed_usb_connection_cannot_open_raw_device(self):
-        other = SimpleNamespace(verified=True, trial_allowed=True, raw_path=RAW,
+        other = SimpleNamespace(verified=True, trial_allowed=True, output_matches=True, raw_path=RAW,
                                 usb_path=Path(USB[0]), usb_inode=124)
         with (patch("motor.select_wheel", return_value=other),
               patch("motor.os.open") as open_raw,
@@ -79,11 +126,11 @@ class AlphaTrialTest(unittest.TestCase):
         open_raw.assert_not_called()
 
     def test_raw_output_rechecks_saved_gain_and_profile_eligibility(self):
-        profile = SimpleNamespace(verified=False, trial_allowed=True, raw_path=RAW,
-                                  diagnostics=lambda: LOCAL_PROFILE)
+        profile = experimental_profile()
         with (tempfile.TemporaryDirectory() as config,
               patch.dict(os.environ, {"XDG_CONFIG_HOME": config}),
               patch("motor.select_wheel", return_value=profile)):
+            set_experimental_ffb(LOCAL_PROFILE, True)
             with self.assertRaisesRegex(ValueError, "ineligible"):
                 output_profile(EVENT, alpha_trial=False, local_gain=True)
             set_local_gain(LOCAL_PROFILE, True)
@@ -98,7 +145,9 @@ class AlphaTrialTest(unittest.TestCase):
               Path(__file__).open("rb") as event):
             profile = SimpleNamespace(event_path=Path(event.name).resolve(),
                                       usb_path=Path(USB[0]), usb_inode=USB[1],
-                                      model=LOCAL_PROFILE["model"], diagnostics=lambda: LOCAL_PROFILE)
+                                      model=LOCAL_PROFILE["model"], diagnostics=lambda: LOCAL_PROFILE,
+                                      descriptor_sha256=None, usb_revision=None, output_matches=True,
+                                      verified=False)
             for enabled in (False, True, False):
                 with self.subTest(enabled=enabled):
                     set_local_gain(LOCAL_PROFILE, enabled)
@@ -118,6 +167,9 @@ class AlphaTrialTest(unittest.TestCase):
                             source.return_value.capabilities.return_value = {}
                             self.assertEqual(wheel_probe.main(), 0)
                             self.assertEqual(fake_motor.call_args.kwargs["native"], enabled)
+                            # The experimental-tier Alpha Mini keeps sine and teardown off by default.
+                            self.assertFalse(fake_motor.call_args.kwargs["sine"])
+                            self.assertFalse(fake_motor.call_args.kwargs["teardown"])
                             self.assertEqual(hid.call_args.kwargs["local_gain"], enabled)
                             self.assertEqual(hid.call_args.kwargs["alpha_trial"], not enabled)
                             hid.return_value.base_strength.assert_not_called()

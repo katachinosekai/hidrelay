@@ -3,6 +3,7 @@
 from collections import namedtuple
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 import fcntl
+import hashlib
 import io
 import os
 from pathlib import Path
@@ -48,6 +49,7 @@ class SetupBootstrapChecks(unittest.TestCase):
         self.enterContext(patch.object(setup, "supports_dnf", return_value=False))
         self.enterContext(patch.object(setup, "in_container", return_value=False))
         self.enterContext(patch.object(setup, "udevadm_command", return_value=Path("/usr/bin/udevadm")))
+        self.outdated = self.enterContext(patch.object(setup, "outdated_rules", return_value=()))
 
     def test_check_setup_lists_issues_without_launching_or_prompting(self):
         status = Status(("pyside6",), ("wheel",), ("Reconnect your wheel.",))
@@ -72,7 +74,7 @@ class SetupBootstrapChecks(unittest.TestCase):
             ):
                 setup.main(args)
                 execute.assert_called_once_with(sys.executable, [
-                    sys.executable, str(setup.APP_DIR / "simagic_ffb_gui.py"), *args,
+                    sys.executable, str(setup.APP_DIR / "hidrelay_gui.py"), *args,
                 ])
 
     def test_help_works_without_qt(self):
@@ -158,7 +160,9 @@ class SetupBootstrapChecks(unittest.TestCase):
         check.assert_called_once_with()
         message, label = dialogs.questions[0]
         self.assertEqual(label, "Install device permissions")
-        self.assertIn("signed", message)
+        # The RPM is not signed by the build, so the prompt must not claim it is.
+        self.assertNotIn("signed", message)
+        self.assertNotIn("all local users", message)
         self.assertIn("hidraw", message)
         self.assertIn("/dev/uinput", message)
         self.assertIn("administrator approval", message)
@@ -268,15 +272,19 @@ class SetupBootstrapChecks(unittest.TestCase):
         )
 
     def test_bundled_permissions_run_through_sealed_stdin(self):
-        snapshot = b"# approved helper source\n"
+        snapshot = setup.permissions_source_snapshot()
         popen = MagicMock()
         process = popen.return_value.__enter__.return_value
         process.stdout = io.BytesIO()
         process.wait.return_value = 0
 
         def check_stdin(command, *, cwd, stdin, stdout, stderr):
+            # The script never comes from a user-writable path: argv holds the
+            # inline verifier and the pinned hash, stdin holds the helper.
             self.assertEqual(command, [setup.PKEXEC, "--disable-internal-agent", setup.SYSTEM_PYTHON,
-                                       "-I", "-S", "-", "permissions", "uinput"])
+                                       "-I", "-S", "-c", setup.VERIFY_AND_RUN, setup.SETUP_ADMIN_SHA256,
+                                       "permissions", "uinput"])
+            self.assertNotIn(str(setup.APP_DIR), " ".join(command))
             self.assertEqual(cwd, "/")
             self.assertEqual(stdout, subprocess.PIPE)
             self.assertEqual(stderr, subprocess.STDOUT)
@@ -292,16 +300,80 @@ class SetupBootstrapChecks(unittest.TestCase):
             patch.object(setup.subprocess, "Popen", popen),
         ):
             self.assertEqual(setup.run_setup("permissions", ("uinput",), FakeDialogs(), snapshot=snapshot)[0], 0)
-        popen.assert_called_once()
+            popen.assert_called_once()
+            popen.reset_mock()
+            self.assertEqual(setup.run_setup("permissions", ("uinput",), FakeDialogs(),
+                                             snapshot=snapshot + b"#")[0], 127)
+            popen.assert_not_called()
+
+    def test_pinned_hash_matches_the_bundled_helper(self):
+        source = (setup.APP_DIR / "setup_admin.py").read_bytes()
+        self.assertEqual(hashlib.sha256(source).hexdigest(), setup.SETUP_ADMIN_SHA256,
+                         "Update SETUP_ADMIN_SHA256 in setup_bootstrap.py after changing setup_admin.py.")
+        self.assertEqual(setup.permissions_source_snapshot(), source)
+        self.assertNotIn("\n", setup.VERIFY_AND_RUN)
+
+    def test_modified_bundled_helper_is_refused_before_any_prompt(self):
+        with tempfile.TemporaryDirectory() as directory:
+            Path(directory, "setup_admin.py").write_bytes(
+                (setup.APP_DIR / "setup_admin.py").read_bytes() + b"\n# changed\n")
+            with patch.object(setup, "APP_DIR", Path(directory)):
+                with self.assertRaisesRegex(OSError, "does not match this HIDRelay release"):
+                    setup.permissions_source_snapshot()
+                dialogs = FakeDialogs()
+                with (
+                    patch.object(setup, "trusted_setup_helper", return_value=False),
+                    patch.object(setup, "run_setup") as run,
+                ):
+                    self.assertFalse(setup.request_setup(dialogs, "permissions", ("wheel",), "Allow?", "Allow", "Done."))
+                run.assert_not_called()
+                self.assertFalse(dialogs.questions)
 
     def test_bundled_helper_runs_as_isolated_python_from_stdin(self):
-        with setup.setup_input(setup.permissions_source_snapshot()) as source:
-            result = subprocess.run(
-                [sys.executable, "-I", "-S", "-", "permissions", "invalid"], cwd="/", stdin=source,
-                capture_output=True, text=True, timeout=5,
-            )
+        snapshot = setup.permissions_source_snapshot()
+        command = [sys.executable, "-I", "-S", "-c", setup.VERIFY_AND_RUN]
+        with setup.setup_input(snapshot) as source:
+            result = subprocess.run([*command, setup.SETUP_ADMIN_SHA256, "permissions", "invalid"], cwd="/",
+                                    stdin=source, capture_output=True, text=True, timeout=5)
         self.assertEqual(result.returncode, 2, result.stderr)
         self.assertIn("permissions [wheel uinput]", result.stderr)
+
+        # A changed helper never runs, even when the caller passes its own hash.
+        tampered = b"raise SystemExit(42)\n" + snapshot
+        for expected in (setup.SETUP_ADMIN_SHA256, "0" * 64):
+            with self.subTest(expected=expected[:8]), setup.setup_input(tampered) as source:
+                result = subprocess.run([*command, expected, "permissions", "invalid"], cwd="/",
+                                        stdin=source, capture_output=True, text=True, timeout=5)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn("Refusing to run the setup helper", result.stderr)
+            self.assertIn(hashlib.sha256(tampered).hexdigest(), result.stderr)
+
+    def test_fallback_prompt_shows_the_pinned_hash(self):
+        dialogs = FakeDialogs(False)
+        with patch.object(setup, "trusted_setup_helper", return_value=False):
+            self.assertFalse(setup.request_setup(dialogs, "permissions", ("wheel",), "Allow?", "Allow", "Done."))
+        self.assertIn(setup.SETUP_ADMIN_SHA256, dialogs.questions[0][0])
+        dialogs = FakeDialogs(False)
+        with patch.object(setup, "trusted_setup_helper", return_value=True):
+            setup.request_setup(dialogs, "permissions", ("wheel",), "Allow?", "Allow", "Done.")
+        self.assertNotIn(setup.SETUP_ADMIN_SHA256, dialogs.questions[0][0])
+
+    def test_outdated_rule_is_updated_even_when_the_package_is_installed(self):
+        self.outdated.return_value = ("wheel",)
+        for source in (None, setup.DEVICE_PERMISSIONS_PACKAGE):
+            dialogs = FakeDialogs(True)
+            with (
+                self.subTest(source=source),
+                patch.object(setup, "permissions_package_installed", return_value=True),
+                patch.object(setup, "permissions_package_source", return_value=source),
+                patch.object(setup, "trusted_setup_helper", return_value=True),
+                patch.object(setup, "run_setup", return_value=(0, "/tmp/setup log")) as run,
+            ):
+                setup.setup_device_access(("wheel",), dialogs)
+            run.assert_called_once()
+            self.assertEqual(run.call_args.args[0], "permissions-rpm" if source else "permissions")
+            self.assertIn("earlier HIDRelay version", dialogs.questions[0][0])
+            self.assertNotIn("already installed", " ".join(dialogs.information))
 
     def test_invalid_permission_keys_never_elevate(self):
         with (
@@ -434,6 +506,43 @@ class SetupBootstrapChecks(unittest.TestCase):
                     trusted, {path: SimpleNamespace(st_mode=mode, st_uid=owner)}
                 ):
                     self.assertFalse(setup.trusted_setup_helper())
+
+
+
+
+class PermissionPackageFallbackTest(unittest.TestCase):
+    def test_failed_package_install_offers_direct_rule_setup(self):
+        calls = []
+
+        def fake_request(dialogs, action, keys, message, label, success, *, retry=True):
+            calls.append((action, retry))
+            return None if action == "permissions-rpm" else True
+
+        with patch.object(setup, "valid_permission_keys", return_value=True), \
+                patch.object(setup, "in_container", return_value=False), \
+                patch.object(setup, "outdated_rules", return_value=()), \
+                patch.object(setup, "permissions_package_installed", return_value=False), \
+                patch.object(setup, "permissions_package_source", return_value="pkg"), \
+                patch.object(setup, "request_setup", side_effect=fake_request):
+            setup.setup_device_access(tuple(setup.PERMISSION_MESSAGES), object())
+        self.assertEqual(calls, [("permissions-rpm", False), ("permissions", True)])
+
+    def test_successful_or_canceled_package_install_stops(self):
+        for outcome in (True, False):
+            calls = []
+
+            def fake_request(dialogs, action, keys, message, label, success, *, retry=True):
+                calls.append(action)
+                return outcome
+
+            with patch.object(setup, "valid_permission_keys", return_value=True), \
+                    patch.object(setup, "in_container", return_value=False), \
+                    patch.object(setup, "outdated_rules", return_value=()), \
+                    patch.object(setup, "permissions_package_installed", return_value=False), \
+                    patch.object(setup, "permissions_package_source", return_value="pkg"), \
+                    patch.object(setup, "request_setup", side_effect=fake_request):
+                setup.setup_device_access(tuple(setup.PERMISSION_MESSAGES), object())
+            self.assertEqual(calls, ["permissions-rpm"])
 
 
 if __name__ == "__main__":

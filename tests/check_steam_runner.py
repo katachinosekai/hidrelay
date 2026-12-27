@@ -13,6 +13,7 @@ import time
 import unittest
 from unittest.mock import patch
 
+from device_consent import set_experimental_ffb
 from local_gain import set_local_gain
 
 
@@ -88,13 +89,20 @@ def select_wheel():
     report = dict(model="Alpha Mini", usb_id="0483:0522", usb_revision="0210",
                   descriptor_sha256=os.environ.get("RUNNER_DESCRIPTOR", "a" * 64),
                   verified=verified, trial_allowed=layout_matches, output_matches=layout_matches)
+    tier = "verified" if verified else ("experimental" if layout_matches else "unavailable")
+    report["ffb_tier"] = tier
     return SimpleNamespace(event_path=Path("/dev/input/event44"), usb_path=usb,
                            usb_inode=usb.stat().st_ino, model=report["model"],
                            verified=report["verified"], trial_allowed=report["trial_allowed"],
+                           output_matches=layout_matches, experimental=tier == "experimental",
+                           ffb=SimpleNamespace(tier=tier, reason="Untested descriptor."),
                            diagnostics=lambda: report)
 '''
 
 VISIBILITY = HELPERS + '''
+def masking_intact(profile):
+    return not (root / "mask-broken").exists()
+
 def hidden_game_command(command, profile):
     if os.environ.get("RUNNER_HIDE_FAIL"):
         raise ValueError("physical wheel not found")
@@ -192,9 +200,9 @@ class SteamRunnerTest(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
-        self.runner = self.root / "simagic-ffb-run"
-        shutil.copy2(APP_DIR / self.runner.name, self.runner)
-        shutil.copy2(APP_DIR / "local_gain.py", self.root / "local_gain.py")
+        self.runner = self.root / "hidrelay-run"
+        for name in (self.runner.name, "local_gain.py", "app_dirs.py", "device_consent.py", "device_registry.py"):
+            shutil.copy2(APP_DIR / name, self.root / name)
         (self.root / "wheel_probe.py").write_text(BRIDGE)
         registry = self.root / "bridge_state.py"
         registry.write_text((APP_DIR / registry.name).read_text() + BRIDGE_TEST_PATHS)
@@ -219,7 +227,15 @@ class SteamRunnerTest(unittest.TestCase):
                         XDG_CONFIG_HOME=str(self.root / "config"),
                         XDG_RUNTIME_DIR=str(self.root / "runtime"),
                         PYTHONPATH=str(self.root), RUNNER_TEST_ROOT=str(self.root))
-        self.log = self.root / "state/assetto-corsa-ffb/steam.log"
+        self.log = self.root / "state/hidrelay/steam.log"
+        for name in ("SteamAppId", "SteamGameId"):
+            self.env.pop(name, None)
+
+    def opt_in_experimental(self, descriptor="a" * 64, enabled=True):
+        report = dict(model="Alpha Mini", usb_id="0483:0522", usb_revision="0210",
+                      descriptor_sha256=descriptor, ffb_tier="experimental")
+        with patch.dict(os.environ, {"XDG_CONFIG_HOME": self.env["XDG_CONFIG_HOME"]}):
+            set_experimental_ffb(report, enabled)
 
     def command(self, *args):
         return [self.runner, *args, "--", sys.executable, self.game,
@@ -262,6 +278,8 @@ class SteamRunnerTest(unittest.TestCase):
         self.assertIn("--live", bridge)
         self.assertIn("--grab", bridge)
         self.assertIn("--dkms-force", bridge)
+        self.assertNotIn("--no-sine-effects", bridge)
+        self.assertNotIn("--no-teardown-commands", bridge)
         self.assertNotIn("--trial", bridge)
         self.assertIn("--native-identity", bridge)
         self.assertEqual(bridge[bridge.index("--device") + 1], "/dev/input/event44")
@@ -272,7 +290,34 @@ class SteamRunnerTest(unittest.TestCase):
         self.assertEqual(self.wait_for("masked-usb"), [str(self.usb), self.usb.stat().st_ino])
         self.assertEqual(bridge[bridge.index("--timeout") + 1], "0")
         self.assertEqual(Path(bridge[bridge.index("--log-file") + 1]),
-                         self.root / "state/assetto-corsa-ffb/steam.log")
+                         self.root / "state/hidrelay/steam.log")
+
+    def test_deprecated_simagic_ffb_run_link_still_launches_the_game(self):
+        # Mirrors ~/.local/bin/simagic-ffb-run -> .../current/app/simagic-ffb-run in old Steam options.
+        bin_dir = self.root / "bin"
+        bin_dir.mkdir()
+        (bin_dir / "simagic-ffb-run").symlink_to(self.runner)
+        result = subprocess.run([bin_dir / "simagic-ffb-run", *self.command()[1:]],
+                                env=self.env, capture_output=True, timeout=12)
+        self.assertEqual(result.returncode, 17, result.stderr)
+        self.assertIn(b"simagic-ffb-run is deprecated", result.stderr)
+        self.assertEqual(self.wait_for("game")["argv"], ["two words", "", "$(literal)", "--balanced"])
+        self.assertTrue(self.wait_for("bridge-stopped"))
+
+    def test_first_run_copies_simagic_bridge_folders(self):
+        old_state = self.root / "state/assetto-corsa-ffb"
+        old_config = self.root / "config/assetto-corsa-ffb/wheelbase-presets"
+        old_state.mkdir(parents=True)
+        old_config.mkdir(parents=True, mode=0o700)
+        (old_state / "steam.log").write_text("old log\n")
+        (old_config / "preset.json").write_text("{}")
+        result = self.run_wrapper()
+        self.assertEqual(result.returncode, 17, result.stderr)
+        self.assertTrue(self.log.read_text().startswith("old log\n"))
+        self.assertEqual((self.root / "config/hidrelay/wheelbase-presets/preset.json").read_text(), "{}")
+        self.assertEqual((old_state / "steam.log").read_text(), "old log\n")
+        self.assertTrue((old_state / ".migrated-to-hidrelay").is_file())
+        self.assertTrue((old_config.parent / ".migrated-to-hidrelay").is_file())
 
     def test_rpm_worker_closes_before_bridge_lifetime_ends(self):
         self.env.update(RUNNER_GAME_MODE="hold-result", RUNNER_CHECK_RPM_CLEANUP="1")
@@ -319,15 +364,92 @@ class SteamRunnerTest(unittest.TestCase):
 
     def test_rpm_options_validate_source_and_range(self):
         for options in (
-            ("--gts-max-rpm", "8000"),
+            ("--no-gts-rpm", "--gts-max-rpm", "8000"),
+            ("--no-gts-rpm", "--gts-port", "9999"),
+            ("--no-gts-rpm", "--gts-rpm", "ac"),
+            ("--gts-max-rpm", "8000", "--gts-port", "0"),
             ("--gts-rpm", "ac", "--gts-max-rpm", "0"),
             ("--gts-rpm", "ac", "--gts-max-rpm", "30001"),
-            ("--gts-rpm", "dirt-rally-2"),
+            ("--gts-rpm", "unknown-game"),
+            ("--gts-port", "65536"),
+            ("--gts-rpm", "f1", "--gts-port", "70000"),
         ):
             with self.subTest(options=options):
                 result = self.run_wrapper(*options)
                 self.assertEqual(result.returncode, 2, result.stderr)
         self.assertFalse((self.root / "bridge").exists())
+
+    GAMES = (
+        ("244210", "ac", "Assetto Corsa"),
+        ("1692250", "f1", "F1 22"), ("2108330", "f1", "F1 23"),
+        ("2488620", "f1", "F1 24"), ("3059520", "f1", "F1 25"),
+        ("2440510", "forza", "Forza Motorsport"),
+        ("1293830", "forza", "Forza Horizon 4"), ("1551360", "forza", "Forza Horizon 5"),
+        ("690790", "dirt-rally-2", "DiRT Rally 2.0"),
+        ("1849250", "ea-wrc", "EA SPORTS WRC"),
+        ("284160", "outgauge", "BeamNG.drive"),
+    )
+
+    def test_rpm_game_detected_from_steam_app_id(self):
+        for app_id, source, name in self.GAMES:
+            with self.subTest(app_id=app_id):
+                (self.root / "rpm-started").unlink(missing_ok=True)
+                self.env["SteamAppId"] = app_id
+                result = self.run_wrapper()
+                self.assertEqual(result.returncode, 17, result.stderr)
+                self.assertEqual(self.wait_for("rpm-started")[1], [source, None, None])
+                line = f"RPM lights: detected {name} (Steam app {app_id})"
+                self.assertIn(line.encode(), result.stderr)
+
+    def test_rpm_detection_falls_back_to_steam_game_id(self):
+        self.env["SteamGameId"] = "690790"
+        result = self.run_wrapper("--gts-max-rpm", "9000", "--gts-port", "21000")
+        self.assertEqual(result.returncode, 17, result.stderr)
+        self.assertEqual(self.wait_for("rpm-started")[1], ["dirt-rally-2", 9000, 21000])
+
+    def test_rpm_detection_ignores_unknown_or_invalid_ids(self):
+        for value in ("12345", "", "24421x", "-244210", "２４４２１０", " ", "1" * 4000, "0" * 30 + "244210"):
+            with self.subTest(value=value[:20]):
+                self.env["SteamAppId"] = value
+                self.env.pop("SteamGameId", None)
+                result = self.run_wrapper()
+                self.assertEqual(result.returncode, 17, result.stderr)
+                self.assertIn(b"RPM lights: not detected; set --gts-rpm to choose a game", result.stderr)
+                self.assertNotIn("rpm-started", [p.name for p in self.root.iterdir()])
+
+    def test_invalid_steam_app_id_does_not_fall_through_to_game_id(self):
+        self.env.update(SteamAppId="abc", SteamGameId="244210")
+        result = self.run_wrapper()
+        self.assertIn(b"not detected", result.stderr)
+        self.assertFalse((self.root / "rpm-started").exists())
+
+    def test_missing_steam_app_id_logs_not_detected(self):
+        result = self.run_wrapper()
+        self.assertIn(b"RPM lights: not detected; set --gts-rpm to choose a game", result.stderr)
+
+    def test_explicit_rpm_game_overrides_detection(self):
+        self.env["SteamAppId"] = "244210"
+        result = self.run_wrapper("--gts-rpm", "forza")
+        self.assertEqual(result.returncode, 17, result.stderr)
+        self.assertEqual(self.wait_for("rpm-started")[1][0], "forza")
+        self.assertNotIn(b"RPM lights:", result.stderr)
+
+    def test_no_gts_rpm_turns_detection_off(self):
+        self.env["SteamAppId"] = "244210"
+        result = self.run_wrapper("--no-gts-rpm")
+        self.assertEqual(result.returncode, 17, result.stderr)
+        self.assertNotIn(b"RPM lights:", result.stderr)
+        self.assertFalse((self.root / "rpm-started").exists())
+
+    def test_help_documents_rpm_detection(self):
+        result = self.run_wrapper("--help")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        text = result.stdout.decode()
+        self.assertIn("--no-gts-rpm", text)
+        self.assertIn("{ac,f1,forza,dirt-rally-2,ea-wrc,outgauge}", text)
+        self.assertNotIn("--gts-rpm ac ", text)
+        self.assertIn("SteamAppId", text)
+        self.assertIn("UDP telemetry", text)
 
     def test_balanced_mode(self):
         result = self.run_wrapper("--balanced")
@@ -343,6 +465,7 @@ class SteamRunnerTest(unittest.TestCase):
 
     def test_alpha_trial_launches_only_trial_force_mode(self):
         self.env.update(RUNNER_TRIAL_ALLOWED="1", RUNNER_UNVERIFIED="1")
+        self.opt_in_experimental()
         result = self.run_wrapper("--alpha-trial")
         self.assertEqual(result.returncode, 17, result.stderr)
         bridge = self.wait_for("bridge")
@@ -352,6 +475,7 @@ class SteamRunnerTest(unittest.TestCase):
 
     def test_alpha_trial_rejects_existing_normal_bridge(self):
         self.env.update(RUNNER_TRIAL_ALLOWED="1", RUNNER_UNVERIFIED="1")
+        self.opt_in_experimental()
         manual = self.start_manual_bridge()
         result = self.run_wrapper("--alpha-trial")
         self.assert_mode_mismatch(result, "native force feedback", "Alpha compatibility trial (bounded output)")
@@ -404,6 +528,7 @@ class SteamRunnerTest(unittest.TestCase):
 
     def test_alpha_local_uses_saved_setting_at_each_launch(self):
         self.env.update(RUNNER_TRIAL_ALLOWED="1", RUNNER_UNVERIFIED="1")
+        self.opt_in_experimental()
         report = dict(model="Alpha Mini", usb_id="0483:0522", usb_revision="0210",
                       descriptor_sha256="a" * 64, verified=False,
                       trial_allowed=True, output_matches=True)
@@ -421,6 +546,7 @@ class SteamRunnerTest(unittest.TestCase):
             set_local_gain(report, True)
             launch_expect("--alpha-local")
             self.env["RUNNER_DESCRIPTOR"] = "b" * 64
+            self.opt_in_experimental("b" * 64)
             launch_expect("--alpha-trial")
             del self.env["RUNNER_DESCRIPTOR"]
             set_local_gain(report, False)
@@ -428,6 +554,7 @@ class SteamRunnerTest(unittest.TestCase):
 
     def test_alpha_local_reuse_checks_saved_setting(self):
         self.env.update(RUNNER_TRIAL_ALLOWED="1", RUNNER_UNVERIFIED="1", RUNNER_REUSE_FORCE="alpha-local")
+        self.opt_in_experimental()
         manual = self.start_manual_bridge()
         self.assert_mode_mismatch(self.run_wrapper("--alpha-local"), "Alpha local mode (game-controlled gain)",
                                   "Alpha compatibility trial (bounded output)")
@@ -444,10 +571,27 @@ class SteamRunnerTest(unittest.TestCase):
 
     def test_compatible_alpha_uses_native_mapping_by_default(self):
         self.env.update(RUNNER_TRIAL_ALLOWED="1", RUNNER_UNVERIFIED="1")
+        self.opt_in_experimental()
         result = self.run_wrapper()
         self.assertEqual(result.returncode, 17, result.stderr)
         self.assertIn("--dkms-force", self.wait_for("bridge"))
         self.assertTrue(self.wait_for("bridge-stopped"))
+
+    def test_experimental_profile_requires_explicit_opt_in(self):
+        self.env.update(RUNNER_TRIAL_ALLOWED="1", RUNNER_UNVERIFIED="1")
+        for args in ((), ("--trial",), ("--alpha-trial",)):
+            with self.subTest(args=args):
+                result = self.run_wrapper(*args)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn(b"Enable experimental force", result.stderr)
+                self.assertFalse((self.root / "game").exists())
+                self.assertFalse((self.root / "bridge").exists())
+        self.opt_in_experimental("c" * 64)
+        self.assertEqual(self.run_wrapper().returncode, 1)
+        self.opt_in_experimental()
+        self.assertEqual(self.run_wrapper().returncode, 17)
+        self.opt_in_experimental(enabled=False)
+        self.assertEqual(self.run_wrapper().returncode, 1)
 
     def test_modes_reject_unapproved_profiles_before_starting_game_or_bridge(self):
         self.env["RUNNER_UNVERIFIED"] = "1"
@@ -613,6 +757,14 @@ class SteamRunnerTest(unittest.TestCase):
         self.assertEqual(self.log.read_text().count("SIMAGIC bridge lost"), 1)
         self.assertIn(b"Relaunch the game", stderr)
         self.assertIn("Relaunch the game", self.log.read_text())
+
+    def test_masked_wheel_reconnect_ends_the_game(self):
+        self.env["RUNNER_GAME_MODE"] = "hold-result"
+        with subprocess.Popen(self.command("--hide-physical"), env=self.env, stderr=subprocess.PIPE) as runner:
+            self.wait_for("game")
+            (self.root / "mask-broken").touch()
+            _, stderr = runner.communicate(timeout=8)
+        self.assertIn(b"new device nodes cannot be hidden", stderr)
 
     def test_owned_bridge_loss_is_logged_and_retains_game_status(self):
         self.env["RUNNER_BRIDGE_MODE"] = "die-during-game"

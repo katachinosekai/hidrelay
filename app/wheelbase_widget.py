@@ -8,6 +8,7 @@ from PySide6.QtWidgets import (
     QMessageBox, QPushButton, QScrollArea, QSpinBox, QVBoxLayout, QWidget,
 )
 
+import settings_gate
 import wheelbase_presets
 import wheelbase_settings
 import wheelbase_backups
@@ -49,6 +50,12 @@ SETTING_TOOLTIPS = {
     "game_friction": "Scales the friction effect sent by the game. The default is 100%.",
     "game_inertia": "Scales the inertia effect sent by the game. The default is 100%.",
 }
+
+
+def _writable_fields(snapshot):
+    if snapshot is None or not getattr(snapshot, "writable", True):
+        return frozenset()
+    return getattr(snapshot, "writable_fields", frozenset(snapshot.values))
 
 
 def _setting_suffix(key, value):
@@ -97,11 +104,17 @@ class WheelbaseWidget(QWidget):
         self.channel = QLabel(textFormat=Qt.TextFormat.PlainText)
         device_layout.addRow("Model", self.model)
         device_layout.addRow("Firmware version", self.firmware)
-        device_layout.addRow("Wheel channel", self.channel)
+        device_layout.addRow("RF channel", self.channel)
         self.unverified_notice = QLabel(
             "Unverified firmware. Review changes carefully before applying.", wordWrap=True,
         )
         device_layout.addRow(self.unverified_notice)
+        self.untested_notice = QLabel(wordWrap=True, textFormat=Qt.TextFormat.PlainText)
+        self.untested_notice.setAccessibleName("Untested wheelbase notice")
+        device_layout.addRow(self.untested_notice)
+        self.acknowledge_button = QPushButton("Allow feel settings writes…")
+        self.acknowledge_button.clicked.connect(self._acknowledge)
+        device_layout.addRow(self.acknowledge_button)
         firmware_link = QLabel(f'<a href="{FIRMWARE_DOWNLOAD_URL}">Official SIMAGIC firmware downloads</a>')
         firmware_link.setOpenExternalLinks(True)
         firmware_link.setTextInteractionFlags(Qt.TextInteractionFlag.LinksAccessibleByMouse |
@@ -135,6 +148,7 @@ class WheelbaseWidget(QWidget):
         settings_layout.setColumnStretch(1, 1)
         self.inputs = {}
         self.setting_help = {}
+        self._rows = {}
         for index, (title, keys) in enumerate(SETTING_GROUPS):
             settings_group = QGroupBox(title)
             form = QFormLayout(settings_group)
@@ -147,6 +161,7 @@ class WheelbaseWidget(QWidget):
                 field.valueChanged.connect(self._edited)
                 self.inputs[key] = field
                 self.setting_help[key] = add_help_row(form, label, field, SETTING_TOOLTIPS[key])
+                self._rows[key] = (form, field.parentWidget())
             row, column = divmod(index, 2)
             settings_layout.addWidget(settings_group, row, column)
         scroll = QScrollArea()
@@ -208,19 +223,31 @@ class WheelbaseWidget(QWidget):
         self.load_preset.setEnabled(writable and has_presets)
         self.delete_preset.setEnabled(writable and has_presets)
         self.save_preset.setEnabled(writable)
+        writable_fields = _writable_fields(self._snapshot)
         for key, field in self.inputs.items():
-            field.setEnabled(writable and key in self._snapshot.values)
+            field.setEnabled(writable and key in self._snapshot.values and key in writable_fields)
+        access = getattr(self._snapshot, "access", None)
+        self.acknowledge_button.setVisible(access is not None and access.next_ack is not None)
+        self.acknowledge_button.setEnabled(available)
 
     def _show_snapshot(self, snapshot):
         self._snapshot = snapshot
-        self.model.setText(snapshot.model if snapshot else "—")
-        self.firmware.setText((snapshot.firmware or "Unavailable") if snapshot else "—")
+        self.model.setText((getattr(snapshot, "firmware_model", None) or "unknown") if snapshot else "—")
+        self.firmware.setText((snapshot.firmware or "unknown") if snapshot else "—")
         self.unverified_notice.setVisible(
             snapshot is not None and getattr(snapshot, "writable", True)
             and not getattr(snapshot, "verified_firmware", True)
+            and getattr(snapshot, "access", None) is None
         )
+        access = getattr(snapshot, "access", None)
+        self.untested_notice.setVisible(access is not None and not access.tested)
+        if access is not None and not access.tested:
+            self.untested_notice.setText(access.reason + " Only settings with a known encoding are shown.")
+        for key, (form, row) in self._rows.items():
+            # Hide fields without a known encoding for this family; show all before a read.
+            form.setRowVisible(row, snapshot is None or access is None or key in snapshot.values)
         channel = getattr(snapshot, "wheel_channel", None)
-        self.channel.setText(str(channel) if channel is not None else "—")
+        self.channel.setText(("unknown" if channel is None else str(channel)) if snapshot else "—")
         for key, field in self.inputs.items():
             with QSignalBlocker(field):
                 if snapshot is None or key not in snapshot.values:
@@ -355,7 +382,9 @@ class WheelbaseWidget(QWidget):
         except (OSError, ValueError) as error:
             self.status.setText(f"Could not load the wheelbase backup. {error}")
             return
-        changes = {key: value for key, value in values.items() if snapshot.values[key] != value}
+        writable_fields = _writable_fields(snapshot)
+        changes = {key: value for key, value in values.items()
+                   if key in writable_fields and snapshot.values[key] != value}
         if not changes:
             self.status.setText("This backup matches the current wheelbase settings.")
             return
@@ -374,7 +403,10 @@ class WheelbaseWidget(QWidget):
         action = "Restore these values on" if restoring else "Apply these changes to"
         allowed = self.restore_button if restoring else self.apply_button
         firmware_notice = ""
-        if not getattr(snapshot, "verified_firmware", True):
+        access = getattr(snapshot, "access", None)
+        if access is not None and not access.tested:
+            firmware_notice = f"{access.reason}\n\n"
+        elif not getattr(snapshot, "verified_firmware", True):
             firmware_notice = f"Unverified firmware {snapshot.firmware}.\n\n"
         choice = QMessageBox.question(
             self, title,
@@ -382,8 +414,41 @@ class WheelbaseWidget(QWidget):
             QMessageBox.StandardButton.Apply | QMessageBox.StandardButton.Cancel,
             QMessageBox.StandardButton.Cancel,
         )
-        if choice == QMessageBox.StandardButton.Apply and allowed.isEnabled() and self._snapshot is snapshot:
+        if choice != QMessageBox.StandardButton.Apply or not allowed.isEnabled() or self._snapshot is not snapshot:
+            return
+        critical = settings_gate.critical_changes(access, changes, snapshot.values)
+        if not critical:
             self._start(partial(wheelbase_settings.apply_settings, snapshot, changes), applying=True)
+            return
+        # Option (a): every change to a critical field on an untested model is confirmed again.
+        labels = [wheelbase_settings.SETTINGS[key][0] for key in critical]
+        second = QMessageBox.warning(
+            self, "Confirm critical change", settings_gate.critical_text(snapshot.model, labels),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No,
+        )
+        if second == QMessageBox.StandardButton.Yes and allowed.isEnabled() and self._snapshot is snapshot:
+            self._start(partial(wheelbase_settings.apply_settings, snapshot, changes, confirm_critical=True),
+                        applying=True)
+
+    @Slot()
+    def _acknowledge(self):
+        snapshot = self._snapshot
+        access = getattr(snapshot, "access", None)
+        if access is None or access.next_ack is None or not self.acknowledge_button.isEnabled():
+            return
+        serial = snapshot.identity.usb_serial
+        choice = QMessageBox.warning(
+            self, "Not physically tested", settings_gate.warning_text(access.next_ack, snapshot.model, serial),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No,
+        )
+        if choice != QMessageBox.StandardButton.Yes or self._snapshot is not snapshot:
+            return
+        try:
+            settings_gate.acknowledge(access.family, serial, access.next_ack)
+        except (OSError, ValueError) as error:
+            self.status.setText(f"Could not save the acknowledgement. {error}")
+            return
+        self._start(wheelbase_settings.read_settings, applying=False)
 
     def _start(self, action, *, applying):
         self._applying = applying

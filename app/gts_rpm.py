@@ -1,4 +1,4 @@
-"""Send live RPM and button lighting to an enrolled GTS wheel over hidraw."""
+"""Send live RPM and button lighting to a GTS wheel over hidraw, behind the lighting profile checks."""
 
 from contextlib import contextmanager, suppress
 from fcntl import ioctl
@@ -55,15 +55,17 @@ def _rpm_report(sample, thresholds):
 
 
 def _send(fd, report):
+    lighting.require_rim("GTS", node=lighting._node_identity(fd))
     data = bytearray(report)
     if ioctl(fd, lighting._SET_PART, data, True) != len(data):
         raise OSError("Incomplete GTS RPM lighting report")
 
 
-def _check_profile(fd, baseline, signature):
-    if (lighting._enrolled_signature() != signature
-            or lighting._get_profile(fd) != baseline):
-        raise ValueError("The enrolled GTS lighting profile changed during RPM output")
+def _check_profile(fd, baseline):
+    # Decoded fields must stay as read; opaque bytes only within the wheel's documented clean-up.
+    current = lighting._get_profile(fd)
+    if lighting.rl.readback_mismatches(lighting.RIM, baseline, baseline, current):
+        raise ValueError("The GTS lighting profile changed during RPM output")
 
 
 def _check_write(fd, profile):
@@ -82,11 +84,12 @@ def run_rpm_lights(
     with _reserve_rpm_output():
         if _current_profile() != profile:
             raise ValueError("The selected wheelbase changed before GTS RPM output")
-        signature = lighting._enrolled_signature()
         with _device(profile, write=True) as fd:
             lighting._verify_firmware(fd, profile)
             baseline = lighting._get_stable_profile(fd, profile)
-            lighting._snapshot(fd, profile, baseline, signature)
+            # Rim code plus the same structural check as profile edits. The live
+            # frames never change the stored profile, so no first-run record is needed.
+            lighting.check_live_profile(baseline, node=lighting._node_identity(fd))
             thresholds = baseline[_THRESHOLDS]
             if any(threshold > 100 for threshold in thresholds):
                 raise ValueError("Unsupported GTS RPM lighting thresholds")
@@ -115,7 +118,7 @@ def run_rpm_lights(
                     # profile periodically to keep control traffic low.
                     if now >= next_profile_check:
                         _require_same_device(fd, profile)
-                        _check_profile(fd, baseline, signature)
+                        _check_profile(fd, baseline)
                         next_profile_check = monotonic() + _PROFILE_INTERVAL
                     _check_write(fd, profile)
                     if stop.is_set():
@@ -128,12 +131,12 @@ def run_rpm_lights(
                         next_write = monotonic() + _WRITE_INTERVAL
             finally:
                 if attempted:
-                    # Use the same device and enrollment guards during cleanup.
+                    # Use the same device and profile guards during cleanup.
                     with suppress(OSError, ValueError):
                         remaining = next_write - monotonic()
                         if remaining > 0:
                             sleep(remaining)
                         _require_same_device(fd, profile)
-                        _check_profile(fd, baseline, signature)
+                        _check_profile(fd, baseline)
                         _check_write(fd, profile)
                         _send(fd, _IDLE_REPORT)

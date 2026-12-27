@@ -36,7 +36,7 @@ def _directory(*, create=False):
     config_home = Path(os.environ.get("XDG_CONFIG_HOME", ""))
     if not config_home.is_absolute():
         config_home = Path.home() / ".config"
-    directory = config_home / "assetto-corsa-ffb" / "wheelbase-backups"
+    directory = config_home / "hidrelay" / "wheelbase-backups"
     return _private_directory(directory, "wheelbase backup", create=create)
 
 

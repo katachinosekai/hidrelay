@@ -36,6 +36,7 @@ class SetupChecks(unittest.TestCase):
         stack.enter_context(patch.object(setup, "BUBBLEWRAP", self.bwrap))
         stack.enter_context(patch.multiple(alpha, USB_DEVICES=self.usb, INPUT_CLASS=self.input, DEVICES=self.dev))
         self.check_event_node = stack.enter_context(patch.object(alpha, "_check_event_node"))
+        self.outdated = stack.enter_context(patch.object(setup, "outdated_rules", return_value=()))
         real_stat = Path.stat
         real_lstat = Path.lstat
 
@@ -104,6 +105,15 @@ class SetupChecks(unittest.TestCase):
         _, raw = self.wheel(1)
         self.denied.update((node, os.R_OK | os.W_OK) for node in (raw, self.uinput))
         self.assertEqual(setup.check_requirements(), setup.SetupStatus(permissions=("wheel", "uinput")))
+
+    def test_outdated_rule_is_offered_for_update_even_with_access(self):
+        self.wheel(1)
+        self.outdated.return_value = ("wheel",)
+        self.assertEqual(setup.check_requirements(),
+                         setup.SetupStatus(permissions=("wheel",), notices=(setup.OUTDATED_RULE_NOTICE,)))
+        self.denied.add((self.uinput, os.R_OK | os.W_OK))
+        self.assertEqual(setup.check_requirements().permissions, ("wheel", "uinput"))
+        self.assertEqual(setup.wheel_connection().permissions, ("uinput",))
 
     def test_connection_ignores_other_devices_and_tracks_supported_device_access(self):
         self.assertEqual(setup.wheel_connection(), setup.WheelConnection(()))

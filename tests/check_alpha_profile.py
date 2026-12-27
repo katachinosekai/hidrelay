@@ -121,6 +121,8 @@ class DiscoveryChecks(unittest.TestCase):
             "model": "Alpha Ultimate", "product": "SIMAGIC Alpha Ultimate",
             "usb_id": "0483:0522", "usb_revision": "0210", "descriptor_sha256": profile.DESCRIPTOR_SHA256,
             "verified": True, "output_matches": True, "trial_allowed": True, "eligibility": "verified",
+            "family": "alpha_ultimate", "ffb_tier": "verified",
+            "ffb_reason": "Verified descriptor and output layout.",
         })
         self.assertNotIn(str(self.root), json.dumps(match.diagnostics()))
         self.assertNotIn("private-USB-serial", json.dumps(match.diagnostics()))
