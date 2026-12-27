@@ -1,7 +1,7 @@
 """Decode, recolour and render a rim's RPM matrix (9 LEDs on the GTS/GTC, 15 on the FX Pro).
 
 Each LED (nine on the GTS) has a row of ten stage cells (``81 + 10 * LED + stage``):
-cell = ``palette << 4 | flash << 3 | effect``. SimPro lays a row out as the
+cell = ``palette << 4 | flash << 3 | effect``. A canonical row holds the
 redline (flashing) cells first, then the normal cells, then 0x95 (off).
 """
 
@@ -68,7 +68,7 @@ class RevMatrix:
     normal: tuple[int | None, ...]     # normal colour per LED (hidden when the LED is off or only flashes)
     redline: tuple[int | None, ...]    # redline colour per LED (hidden while the redline is off)
     widths: tuple[int | None, ...]     # stages in which the LED lights
-    canonical: bool                    # every row follows SimPro's layout and effect bits
+    canonical: bool                    # every row follows the canonical layout and effect bits
 
 
 def _parse_row(row: bytes):

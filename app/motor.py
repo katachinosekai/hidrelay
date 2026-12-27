@@ -38,12 +38,13 @@ TRIAL_GAIN = 13107
 BLOCKS = {e.FF_CONSTANT: 0x01, e.FF_DAMPER: 0x05}
 # Condition blocks share the damper's 0x03 parameter layout (checked against simagic-ff).
 CONDITION_BLOCKS = {e.FF_SPRING: 0x06, e.FF_FRICTION: 0x07, e.FF_INERTIA: 0x09}
-# The sine block and its 0x04 parameter encoding are not in simagic-ff; they are
-# verified on the Alpha Ultimate and on by default (--no-sine-effects).
+# The sine block and its 0x04 parameter encoding come from protocol analysis (they
+# are not in simagic-ff); verified on the Alpha Ultimate and on by default there
+# (--no-sine-effects).
 SINE_BLOCK = 0x02
 SINE_MIN_PERIOD_MS = 20
-# Teardown reports, absent from simagic-ff; verified on the Alpha Ultimate and on
-# by default (--no-teardown-commands).
+# Teardown reports come from protocol analysis (not in simagic-ff); verified on the
+# Alpha Ultimate and on by default there (--no-teardown-commands).
 CONTROL_REPORT = 0x0b
 CONTROL_STOP_ALL = 0x03
 DESTROY_REPORT = 0x45

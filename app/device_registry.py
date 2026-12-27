@@ -7,10 +7,12 @@ selectors, field encodings and control counts. Every lookup returns an explicit
 Sources, cross-checked where both cover a fact:
 - JacKeTUs/simagic-ff (GPL-2.0, commit 6fa8c4bc): USB IDs, the Alpha output
   report, and the 0x80/0x81 settings offsets 2-23 and 55.
-- Protocol observation (facts derived from observed device reports and
-  configuration traffic, no vendor code): the base identity matrix, Alpha
-  firmware model bands, EVO torque codes, rim selector codes, direct rim USB
-  IDs and control counts.
+- Interoperability analysis of the device protocol, from device reports, the
+  configuration traffic of the vendor's software and analysis of that software
+  (protocol facts only; no vendor code or assets are included): the base
+  identity matrix, Alpha firmware model bands, EVO torque codes, rim selector
+  codes, direct rim USB IDs and control counts. Verified on real hardware
+  where noted.
 """
 
 from dataclasses import dataclass, field
@@ -129,7 +131,7 @@ RIMS = (
               RimLayout(8, seven_way=2, push_knobs=2)),
     RimFamily("gtc", "GTC", 4, (ST_VID, 0x0529), "GTC Wheel", 36,
               RimLayout(8, rotaries=2, thumb_wheels=4, seven_way=2, rpm_lights=True)),
-    RimFamily("gts", "GTS", 5, (ST_VID, 0x0529), "GTS Wheel", 29,  # 27 from protocol observation + knob presses 19/21 verified on a real GTS
+    RimFamily("gts", "GTS", 5, (ST_VID, 0x0529), "GTS Wheel", 29,  # 27 from protocol analysis + knob presses 19/21 verified on a real GTS
               RimLayout(7, rotaries=2, seven_way=2, clutch_paddles=0, rpm_lights=True)),
     RimFamily("gt_neo", "GT Neo", 6, (SIMAGIC_VID, 0x0805), None, 38,
               RimLayout(10, rotaries=4, thumb_wheels=2, seven_way=2, rpm_lights=True)),

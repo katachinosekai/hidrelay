@@ -35,7 +35,7 @@ MATRIX_SLOTS = range(MATRIX_START, MATRIX_START + MATRIX_STAGES * MATRIX_COLUMNS
 BRIGHTNESS = 231
 MODE = 232
 CLUTCH_VALUE = 233
-UNDECODED_234 = 234                    # SimPro mirrors 231 here; the wheel does not
+UNDECODED_234 = 234                    # meaning unknown; may follow 231 after some writes, the wheel resets it
 OPAQUE_235 = 235                       # not a firmware version: flips 0x31/0x00 on its own
 TAIL = range(236, 241)
 
@@ -43,7 +43,7 @@ PALETTE = ("Red", "Orange", "Yellow", "Green", "Blue", "Cyan", "Purple", "White"
 EFFECTS = ("Static", "ABS", "Traction Control", "Pit Limiter", "DRS", "Flag")             # 0..5
 FLASH_BIT = 0x08
 
-# Wheel-side clean-up observed on the GTS (SimPro leftovers -> sanitized read):
+# Wheel-side clean-up observed on the GTS (stale bytes in unused slots -> sanitized read):
 # unused binding slots reset to 0, the clutch value reset to its default 0x32,
 # byte 234 set to 0x01, and the nibble rules below for unused LED and matrix slots.
 CLUTCH_DEFAULT = 0x32
@@ -122,10 +122,10 @@ class RimLighting:
 
 GTS = RimLighting(
     key="gts",
-    # Each SimPro assignment change touched only its own byte (verified on the wheel).
+    # Each button's colour and assignment live in its own byte (verified on the wheel).
     buttons=(("B1", 51), ("B2", 52), ("B3", 53), ("B4", 54), ("B5", 55), ("B6", 56), ("B7", 57)),
     rev_columns=9,
-    # SimPro forces these identity entries for the GTS; a cheap rim sanity check.
+    # The GTS always reports these identity entries; a cheap rim sanity check.
     sentinels=((19, 0x12), (21, 0x14)),
     unused_bindings=frozenset({8, 24, 27, *range(33, 41)}),
     tested=True,
@@ -320,7 +320,7 @@ def opaque_change_allowed(rim: RimLighting, offset: int, before: int, after: int
 
     The documented clean-up only. Everything else must stay exactly as read.
     ``brightness`` is the brightness written in the same report: byte 234 is
-    undecoded, so it may also follow byte 231 as SimPro writes it.
+    undecoded, so it may also follow byte 231 after some writes.
     """
     if after == before:
         return True
