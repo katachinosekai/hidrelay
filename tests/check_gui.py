@@ -132,6 +132,29 @@ class BridgeWindowTest(unittest.TestCase):
         self.assertEqual(words[words.index("--gts-rpm"):words.index("--")],
                          ["--gts-rpm", "custom", "--gts-max-rpm", "8000"])
 
+    def test_drs_light_choice_is_carried_into_f1_and_automatic_commands(self):
+        game, drs = self.window.gts_rpm_game, self.window.gts_drs
+        self.assertEqual([drs.itemData(i) for i in range(drs.count())], ["open", "allowed"])
+        self.assertEqual(drs.currentData(), "open")
+        self.assertTrue(drs.isEnabled())
+        self.assertIn("F1 only", self.window.drs_help.accessibleDescription())
+        self.assertIs(self.window.drs_label.buddy(), drs)
+        self.assertNotIn("--gts-drs", self.window.command.text())
+        drs.setCurrentIndex(drs.findData("allowed"))
+        words = shlex.split(self.window.command.text())
+        self.assertEqual(words[words.index("--gts-drs"):words.index("--")], ["--gts-drs", "allowed"])
+        game.setCurrentIndex(game.findData("f1"))
+        words = shlex.split(self.window.command.text())
+        self.assertEqual(words[words.index("--gts-rpm"):words.index("--")],
+                         ["--gts-rpm", "f1", "--gts-drs", "allowed"])
+        for source in ("ac", "custom", "off"):
+            game.setCurrentIndex(game.findData(source))
+            self.assertFalse(drs.isEnabled())
+            self.assertNotIn("--gts-drs", self.window.command.text())
+        self.assertEqual(steam_command(self.runner, "--native-identity", None, mangohud=False, gamemode=False,
+                                       obs=False, gts_rpm="f1", gts_drs="open").split()[-4:],
+                         ["--gts-rpm", "f1", "--", "%command%"])
+
     def test_rpm_launch_options_default_to_automatic_with_optional_fallback_redline(self):
         game = self.window.gts_rpm_game
         redline = self.window.gts_max_rpm

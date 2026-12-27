@@ -176,8 +176,9 @@ sys.exit(17)
 
 
 RPM_TELEMETRY = HELPERS + '''
-def rpm_samples(source, stop, *, max_rpm=None, port=None, include_buttons=False):
+def rpm_samples(source, stop, *, max_rpm=None, port=None, include_buttons=False, drs="open"):
     assert include_buttons
+    record("rpm-drs", drs)
     try:
         if os.environ.get("RUNNER_RPM_FAIL"):
             raise OSError("telemetry port unavailable")
@@ -373,6 +374,8 @@ class SteamRunnerTest(unittest.TestCase):
             ("--gts-rpm", "unknown-game"),
             ("--gts-port", "65536"),
             ("--gts-rpm", "f1", "--gts-port", "70000"),
+            ("--gts-rpm", "f1", "--gts-drs", "closed"),
+            ("--no-gts-rpm", "--gts-drs", "allowed"),
         ):
             with self.subTest(options=options):
                 result = self.run_wrapper(*options)
@@ -440,6 +443,18 @@ class SteamRunnerTest(unittest.TestCase):
         self.assertEqual(result.returncode, 17, result.stderr)
         self.assertEqual(self.wait_for("rpm-started")[1], ["custom", 8000, 20801])
 
+    def test_gts_drs_mode_reaches_telemetry(self):
+        self.env["SteamAppId"] = "2488620"
+        result = self.run_wrapper()
+        self.assertEqual(result.returncode, 17, result.stderr)
+        self.assertEqual(self.wait_for("rpm-drs"), "open")
+        for options in (("--gts-drs", "allowed"), ("--gts-rpm", "f1", "--gts-drs", "allowed")):
+            with self.subTest(options=options):
+                (self.root / "rpm-drs").unlink()
+                result = self.run_wrapper(*options)
+                self.assertEqual(result.returncode, 17, result.stderr)
+                self.assertEqual(self.wait_for("rpm-drs"), "allowed")
+
     def test_no_gts_rpm_turns_detection_off(self):
         self.env["SteamAppId"] = "244210"
         result = self.run_wrapper("--no-gts-rpm")
@@ -456,6 +471,7 @@ class SteamRunnerTest(unittest.TestCase):
         self.assertNotIn("--gts-rpm ac ", text)
         self.assertIn("SteamAppId", text)
         self.assertIn("UDP telemetry", text)
+        self.assertIn("--gts-drs {open,allowed}", text)
 
     def test_balanced_mode(self):
         result = self.run_wrapper("--balanced")

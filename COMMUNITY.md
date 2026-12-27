@@ -295,7 +295,9 @@ telemetry stops. In Assetto Corsa, it also triggers saved ABS and Traction
 Control button effects while those systems are intervening. Saved Pit
 Limiter, DRS and Flag effects follow F1 (pit limiter, DRS open, FIA flag),
 OutGauge (pit limiter) and custom telemetry; these three are not yet
-verified on a physical GTS.
+verified on a physical GTS. For F1, **DRS light** chooses whether DRS
+lights while the flap is open (**DRS open**, the default) or whenever DRS
+may be used (**DRS allowed**, `--gts-drs allowed`).
 
 For Assetto Corsa, the bridge reads the car's redline from a plain-text `data/engine.ini` when
 available. If the car uses packed data and the rev bar stays off, enter the

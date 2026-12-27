@@ -91,7 +91,7 @@ def parse_args(argv):
         usage="%(prog)s [--trial] "
               "[--native-identity | --hide-physical | --virtual-identity] "
               "[--gts-rpm {ac,f1,forza,dirt-rally-2,ea-wrc,outgauge,custom} | --no-gts-rpm] "
-              "[--gts-port PORT] [--gts-max-rpm RPM] "
+              "[--gts-port PORT] [--gts-max-rpm RPM] [--gts-drs {open,allowed}] "
               "-- COMMAND [ARG ...]",
         epilog="Without a force option, the game can use an existing bridge's settings. "
                "Without --gts-rpm, the game is detected from Steam's SteamAppId and RPM lights stay off "
@@ -125,6 +125,9 @@ def parse_args(argv):
                              "20777, forza 5300, outgauge 4444, custom 20800)")
     parser.add_argument("--gts-max-rpm", type=int, metavar="RPM",
                         help="Fallback redline when the game does not report one (1–30000 RPM)")
+    parser.add_argument("--gts-drs", choices=("open", "allowed"), default="open",
+                        help="F1 only: light DRS while the flap is open (open, default) or while DRS "
+                             "may be used (allowed)")
     parser.set_defaults(wheel_mode="native")
     options = argv
     command = []
@@ -138,6 +141,8 @@ def parse_args(argv):
         parser.error("--gts-max-rpm needs RPM lights on and a value between 1 and 30000")
     if args.gts_port is not None and (args.no_gts_rpm or not 1 <= args.gts_port <= 65535):
         parser.error("--gts-port needs RPM lights on and a value between 1 and 65535")
+    if args.gts_drs != "open" and args.no_gts_rpm:
+        parser.error("--gts-drs needs RPM lights on")
     if not command:
         parser.error("pass the game command and its arguments after --")
     return args, command
@@ -221,7 +226,8 @@ def drive_rpm_lights(args, profile, stop, log_file):
         from gts_rpm import run_rpm_lights
         from rpm_telemetry import rpm_samples
 
-        samples = rpm_samples(args.gts_rpm, stop, max_rpm=args.gts_max_rpm, port=args.gts_port, include_buttons=True)
+        samples = rpm_samples(args.gts_rpm, stop, max_rpm=args.gts_max_rpm, port=args.gts_port, include_buttons=True,
+                              drs=args.gts_drs)
         with closing(samples):
             run_rpm_lights(profile, samples, stop)
     except (ImportError, OSError, RuntimeError, ValueError) as error:

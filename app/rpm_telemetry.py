@@ -156,6 +156,10 @@ DEFAULT_PORTS = {"f1": 20777, "forza": 5300, "dirt-rally-2": 20777, "ea-wrc": 20
 PASSIVE_SOURCES = frozenset(DEFAULT_PORTS)
 _NO_BUTTONS = frozenset()
 FLAGS = ("green", "blue", "yellow", "black", "white")
+# What lights "DRS" from F1: the DRS flap is open (m_drs) or DRS may be used (m_drsAllowed).
+DRS_OPEN = "open"
+DRS_ALLOWED = "allowed"
+DRS_MODES = (DRS_OPEN, DRS_ALLOWED)
 
 
 def _rpm_value(value):
@@ -180,13 +184,16 @@ class _F1Parser:
     - Packet 6 Car Telemetry: 22 x 60 byte cars, engineRPM u16 at +16, then 3
       trailing bytes: 1347 bytes (2022), 1352 (2023+; the 2023 size is stated
       in the F1 23 spec, 2024/2025 use the same struct per the F1 24 gist).
-      m_drs u8 at +18 ("0 = off, 1 = on") is reported as "DRS".
+      m_drs u8 at +18 ("0 = off, 1 = on") is reported as "DRS" by default
+      (drs="open").
     - Packet 7 Car Status: maxRPM u16 at +17; 47 byte cars (2022, 1058 bytes)
       or 55 byte cars (2023+, 1239 bytes). m_pitLimiterStatus u8 at +4
       ("0 = off, 1 = on") is reported as "Pit Limiter" and m_vehicleFiaFlags
       s8 at +28 ("-1 = invalid/unknown, 0 = none, 1 = green, 2 = blue,
       3 = yellow", plus "4 = red" in 2022) as the flag; red and unknown show
-      no flag. Offsets follow the field order in the F1 23 README and the
+      no flag. With drs="allowed", m_drsAllowed u8 at +22 ("0 = not allowed,
+      1 = allowed", after maxRPM u16 +17, idleRPM u16 +19, maxGears u8 +21)
+      is reported as "DRS" instead of m_drs. Offsets follow the field order in the F1 23 README and the
       cm-telemetry f1_2022 structs above; both layouts match up to +28.
     The official EA forum posts (forums.ea.com "F1 24/25 UDP Specification")
     were not retrievable (HTTP 403), so 2024/2025 sizes are unconfirmed there;
@@ -200,9 +207,13 @@ class _F1Parser:
     _SIZES = {2022: (24, 1347, 1058), 2023: (29, 1352, 1239), 2024: (29, 1352, 1239), 2025: (29, 1352, 1239)}
     _FIA_FLAGS = {1: "green", 2: "blue", 3: "yellow"}
 
-    def __init__(self):
+    def __init__(self, drs=DRS_OPEN):
+        if drs not in DRS_MODES:
+            raise ValueError(f"DRS light mode must be one of: {', '.join(DRS_MODES)}")
+        self.drs_allowed_mode = drs == DRS_ALLOWED
         self.max_rpm = None
         self.pit_limiter = False
+        self.drs_allowed = False
         self.flag = None
 
     def __call__(self, packet):
@@ -222,6 +233,7 @@ class _F1Parser:
             car = header + player * ((status_size - header) // 22)
             self.max_rpm = _redline_value(struct.unpack_from("<H", packet, car + 17)[0])
             self.pit_limiter = packet[car + 4] == 1
+            self.drs_allowed = packet[car + 22] == 1
             self.flag = self._FIA_FLAGS.get(struct.unpack_from("<b", packet, car + 28)[0])
             return None
         if packet_id != 6 or len(packet) != telemetry_size:
@@ -230,8 +242,8 @@ class _F1Parser:
         rpm = _rpm_value(struct.unpack_from("<H", packet, car + 16)[0])
         if rpm is None:
             return None
-        lights = frozenset(label for label, on in (("Pit Limiter", self.pit_limiter), ("DRS", packet[car + 18] == 1))
-                           if on)
+        drs = self.drs_allowed if self.drs_allowed_mode else packet[car + 18] == 1
+        lights = frozenset(label for label, on in (("Pit Limiter", self.pit_limiter), ("DRS", drs)) if on)
         return rpm, self.max_rpm, lights, self.flag
 
 
@@ -381,13 +393,13 @@ def _custom(packet):
     return rpm, redline, CUSTOM_LIGHTS.intersection(lights), flag
 
 
-def _passive_parser(source):
-    return {"f1": _F1Parser, "forza": lambda: _forza, "dirt-rally-2": lambda: _dirt_rally_2,
+def _passive_parser(source, drs=DRS_OPEN):
+    return {"f1": lambda: _F1Parser(drs), "forza": lambda: _forza, "dirt-rally-2": lambda: _dirt_rally_2,
             "ea-wrc": lambda: _ea_wrc, "outgauge": lambda: _outgauge, "custom": lambda: _custom}[source]()
 
 
-def _passive_samples(stop, source, port, max_rpm, include_buttons):
-    parse = _passive_parser(source)
+def _passive_samples(stop, source, port, max_rpm, include_buttons, drs):
+    parse = _passive_parser(source, drs)
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as server:
         server.settimeout(_POLL_INTERVAL)
         server.bind(("127.0.0.1", port))
@@ -412,12 +424,13 @@ def _passive_samples(stop, source, port, max_rpm, include_buttons):
                 yield (rpm, redline) if redline is not None else None
 
 
-def rpm_samples(source, stop, *, max_rpm=None, port=None, include_buttons=False):
+def rpm_samples(source, stop, *, max_rpm=None, port=None, include_buttons=False, drs=DRS_OPEN):
     """Yield (current RPM, redline RPM) or None while no usable data arrives.
 
     With include_buttons, yield (current RPM, redline RPM or None, active
     button labels as a frozenset, flag name from FLAGS or None) for every
-    valid telemetry frame.
+    valid telemetry frame. Drs picks what lights "DRS" from F1 (DRS_MODES);
+    other sources ignore it.
     Stop accepts a callable or an Event. Close the iterator to release the
     socket immediately when the consumer stops before requesting another sample.
     """
@@ -428,10 +441,13 @@ def rpm_samples(source, stop, *, max_rpm=None, port=None, include_buttons=False)
             raise ValueError("A manual RPM limit is not supported for this source")
         if type(max_rpm) is not int or not 1 <= max_rpm <= MAX_RPM:
             raise ValueError(f"Manual RPM limit must be an integer from 1 to {MAX_RPM}")
+    if drs not in DRS_MODES:
+        raise ValueError(f"DRS light mode must be one of: {', '.join(DRS_MODES)}")
     stopped = stop.is_set if hasattr(stop, "is_set") else stop
     if source == "ac":
         yield from _ac_samples(stopped, port or AC_PORT, max_rpm, include_buttons)
     elif source in PASSIVE_SOURCES:
-        yield from _passive_samples(stopped, source, port or DEFAULT_PORTS[source], max_rpm, include_buttons)
+        yield from _passive_samples(stopped, source, port or DEFAULT_PORTS[source], max_rpm, include_buttons,
+                                    drs)
     else:
         raise ValueError(f"Unsupported RPM telemetry source: {source}")

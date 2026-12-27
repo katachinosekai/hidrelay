@@ -185,12 +185,13 @@ def f1_telemetry(fmt=2024, rpm=11000, player=3, drs=0):
     return header + bytes(cars) + bytes(3)
 
 
-def f1_status(fmt=2024, max_rpm=13000, player=3, pit_limiter=0, fia_flag=0):
+def f1_status(fmt=2024, max_rpm=13000, player=3, pit_limiter=0, fia_flag=0, drs_allowed=0):
     header = f1_header(fmt, 7, player)
     entry = 47 if fmt == 2022 else 55
     cars = bytearray(22 * entry)
     struct.pack_into("<H", cars, player * entry + 17, max_rpm)
     cars[player * entry + 4] = pit_limiter
+    cars[player * entry + 22] = drs_allowed
     struct.pack_into("<b", cars, player * entry + 28, fia_flag)
     return header + bytes(cars)
 
@@ -237,6 +238,27 @@ class PassiveParserTest(unittest.TestCase):
         self.assertIsNone(parse(b""))
         self.assertIsNone(parse(f1_header(2024, 2) + bytes(1352 - 29)))
         self.assertIsNone(parse(f1_telemetry(rpm=65535)))
+
+    def test_f1_drs_light_follows_open_or_allowed_mode(self):
+        for fmt in (2022, 2023, 2024, 2025):
+            with self.subTest(fmt=fmt):
+                for parse in (telemetry._F1Parser(), telemetry._F1Parser("open")):
+                    parse(f1_status(fmt, drs_allowed=1))
+                    self.assertEqual(parse(f1_telemetry(fmt))[2], frozenset())
+                    self.assertEqual(parse(f1_telemetry(fmt, drs=1))[2], frozenset({"DRS"}))
+                parse = telemetry._F1Parser("allowed")
+                self.assertEqual(parse(f1_telemetry(fmt, drs=1))[2], frozenset())
+                parse(f1_status(fmt, drs_allowed=1, pit_limiter=1))
+                self.assertEqual(parse(f1_telemetry(fmt))[2], frozenset({"Pit Limiter", "DRS"}))
+                parse(f1_status(fmt, drs_allowed=2))
+                self.assertEqual(parse(f1_telemetry(fmt, drs=1))[2], frozenset())
+                parse(f1_status(fmt, drs_allowed=0))
+                self.assertEqual(parse(f1_telemetry(fmt, drs=1))[2], frozenset())
+        self.assertEqual(telemetry.DRS_MODES, ("open", "allowed"))
+        with self.assertRaises(ValueError):
+            telemetry._F1Parser("closed")
+        with self.assertRaises(ValueError):
+            next(telemetry.rpm_samples("f1", lambda: True, drs="closed"))
 
     def test_f1_pit_limiter_drs_and_fia_flag(self):
         for fmt in (2022, 2023, 2024, 2025):

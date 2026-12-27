@@ -60,6 +60,11 @@ tab is **ABS**, **Traction Control**, **Pit Limiter**, **DRS** or **Flag**
 to match. Pit Limiter, DRS and Flag are based on protocol notes and are
 not yet verified on a physical GTS; ABS and Traction Control are.
 
+Your helper decides what `"DRS"` means. For the built-in F1 reader, DRS
+lights while the DRS flap is open by default; choose **DRS allowed** next
+to **RPM lights** (`hidrelay-run --gts-drs allowed`) to light it whenever
+DRS may be used instead.
+
 ## Rate
 
 Send 10 to 60 packets per second; 30 is a good default. HIDRelay clears the

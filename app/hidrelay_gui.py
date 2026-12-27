@@ -65,6 +65,13 @@ GTS_RPM_OPTIONS = (
     ("OutGauge (LFS, BeamNG)", "outgauge"),
     ("Custom telemetry (port 20800)", "custom"),
 )
+GTS_DRS_OPEN = "open"
+GTS_DRS_OPTIONS = (
+    ("DRS open", GTS_DRS_OPEN),
+    ("DRS allowed", "allowed"),
+)
+# Sources whose telemetry the DRS choice can apply to (Automatic may detect F1).
+GTS_DRS_SOURCES = (None, GTS_RPM_AUTOMATIC, "f1")
 COMPATIBILITY_MODELS = tuple(base.name for base in BASES if base.protocol == "alpha")
 FFB_TIERS = ("verified", "experimental", "unavailable")
 IDENTIFICATION_ERROR = ("Could not identify a single original SIMAGIC Alpha-series wheelbase. "
@@ -84,7 +91,7 @@ def default_runner(script):
 
 
 def steam_command(runner, wheel, force, *, mangohud, gamemode, obs, proton_options=(),
-                  gts_rpm=None, gts_max_rpm=None):
+                  gts_rpm=None, gts_max_rpm=None, gts_drs=None):
     words = ["MANGOHUD=1"] if mangohud else []
     words.extend(proton_options)
     # Split Steam's placeholder at a shell quote boundary if it appears in the path.
@@ -100,6 +107,8 @@ def steam_command(runner, wheel, force, *, mangohud, gamemode, obs, proton_optio
         words.extend(("--gts-rpm", gts_rpm))
     if gts_rpm not in (None, GTS_RPM_OFF) and gts_max_rpm:
         words.extend(("--gts-max-rpm", str(gts_max_rpm)))
+    if gts_rpm in GTS_DRS_SOURCES and gts_drs not in (None, GTS_DRS_OPEN):
+        words.extend(("--gts-drs", gts_drs))
     words.append("--")
     if gamemode:
         words.append("gamemoderun")
@@ -354,6 +363,14 @@ class BridgeWindow(QWidget):
             "when the car's redline is unavailable from the game's telemetry (always for OutGauge, "
             "and for custom packets without a redline).",
         )
+        self.gts_drs = self.make_combo(GTS_DRS_OPTIONS)
+        self.drs_label = QLabel("&DRS light")
+        self.drs_label.setBuddy(self.gts_drs)
+        self.drs_help = InfoButton(
+            "DRS light", "F1 only: choose what lights the GTS DRS button. DRS open lights it while the "
+            "DRS flap is open; DRS allowed lights it whenever the game says DRS may be used. "
+            "Available with Automatic or F1.",
+        )
         rpm_options = QHBoxLayout()
         rpm_options.addWidget(rpm_label)
         rpm_options.addWidget(self.gts_rpm_game, 1)
@@ -361,6 +378,9 @@ class BridgeWindow(QWidget):
         rpm_options.addWidget(self.redline_label)
         rpm_options.addWidget(self.gts_max_rpm)
         rpm_options.addWidget(self.redline_help)
+        rpm_options.addWidget(self.drs_label)
+        rpm_options.addWidget(self.gts_drs)
+        rpm_options.addWidget(self.drs_help)
         steam_layout.addLayout(rpm_options)
 
         self.command = QLineEdit(readOnly=True)
@@ -388,6 +408,7 @@ class BridgeWindow(QWidget):
         self.force.currentIndexChanged.connect(self.update_command)
         self.gts_rpm_game.currentIndexChanged.connect(self.update_command)
         self.gts_max_rpm.valueChanged.connect(self.update_command)
+        self.gts_drs.currentIndexChanged.connect(self.update_command)
         self.bridge.stateChanged.connect(self.update_actions)
         self.wheel_check.stateChanged.connect(self.update_actions)
         self.wheelbase_settings.busy_changed.connect(self.update_actions)
@@ -422,11 +443,14 @@ class BridgeWindow(QWidget):
         rpm_on = gts_rpm != GTS_RPM_OFF
         self.gts_max_rpm.setEnabled(rpm_on)
         self.redline_label.setEnabled(rpm_on)
+        drs_on = gts_rpm in GTS_DRS_SOURCES
+        self.gts_drs.setEnabled(drs_on)
+        self.drs_label.setEnabled(drs_on)
         command = steam_command(self.runner, self.wheel.currentData(), self.force.currentData(),
                                 mangohud=self.mangohud.isChecked(),
                                 gamemode=self.gamemode.isChecked(), obs=self.obs.isChecked(),
                                 proton_options=proton_options, gts_rpm=gts_rpm,
-                                gts_max_rpm=self.gts_max_rpm.value())
+                                gts_max_rpm=self.gts_max_rpm.value(), gts_drs=self.gts_drs.currentData())
         self.command.setText(command)
         self.command.setCursorPosition(0)
         self.copy_button.setText("&Copy")
