@@ -1,7 +1,7 @@
 # HIDRelay community guide
 
 This guide covers [HIDRelay 0.3.0](https://github.com/katachinosekai/hidrelay/releases/tag/v0.3.0)
-(formerly Simagic Bridge) for Linux x86-64. The bridge detects original
+for Linux x86-64. The bridge detects original
 SIMAGIC Alpha, Alpha Mini, and Alpha Ultimate wheelbases in normal USB mode.
 Force feedback was verified on the Alpha Ultimate. A matching USB output
 layout is required for full force feedback.
