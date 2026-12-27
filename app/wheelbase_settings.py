@@ -70,13 +70,23 @@ _FIELDS = {
 }
 _LEGACY_FIELDS = ("max_angle", "ff_strength", "mechanical_damper")
 # Each command copies its full live status range to preserve unrelated bytes.
-# The Alpha EVO slew-rate byte at 52 must be preserved in the filter command.
+# Group 4 (filter level) is the 80 04 frame confirmed on an Alpha Ultimate v195:
+# frame bytes 2..15 mirror status bytes 46..59, except that frame byte 2 is
+# always 0 and frame byte 13 carries only the low nibble of status byte 57.
+# The wireless channel (55) and the rest of 57 are thereby sent back unchanged.
+# The older 80 10 39 00 07 layout is ignored by the Alpha and is not used:
+# every base HIDRelay writes is an Alpha-protocol base (settings_gate keeps
+# other protocols read-only).
 _GROUPS = {
     1: (b"\x80\x01", slice(2, 16)),
     2: (b"\x80\x02", slice(16, 24)),
-    4: (b"\x80\x10\x39\x00\x07", slice(48, 53)),
+    4: (b"\x80\x04", slice(46, 60)),
 }
-_VERIFIED_STATUS_RANGES = (slice(0, 24), slice(47, 53), slice(58, 60))
+_FILTER_GROUP_ZERO_OFFSET = 46
+_FILTER_GROUP_NIBBLE_OFFSET = 57
+# Readback and the pre-write consistency check compare these status bytes,
+# including everything the filter frame mirrors (46..59).
+_VERIFIED_STATUS_RANGES = (slice(0, 24), slice(46, 60))
 _STATUS_ID = 0x81
 _REPORT_LENGTH = 64
 _WHEEL_CHANNEL_OFFSET = 55
@@ -261,16 +271,25 @@ def _check_rotation(profile, old_angle, angle):
         raise ValueError("Center the steering wheel before changing its steering angles")
 
 
-def _settings_payload(group, status, changes):
+def _group_report(group, source):
+    """The 64-byte feature report that writes ``source``'s bytes for ``group``."""
     header, body = _GROUPS[group]
+    data = bytearray(source[body])
+    if group == 4:
+        data[_FILTER_GROUP_ZERO_OFFSET - body.start] = 0
+        data[_FILTER_GROUP_NIBBLE_OFFSET - body.start] &= 0x0F
+    report = bytearray(_REPORT_LENGTH)
+    payload = header + data
+    report[:len(payload)] = payload
+    return report
+
+
+def _settings_payload(group, status, changes):
     expected = status.copy()
     for name, value in changes.items():
         offset, fmt = _FIELDS[name]
         pack_into(fmt, expected, offset, value)
-    report = bytearray(_REPORT_LENGTH)
-    payload = header + expected[body]
-    report[:len(payload)] = payload
-    return report, expected
+    return _group_report(group, expected), expected
 
 
 def _readback(fd, profile, expected):
@@ -289,16 +308,14 @@ def _auto_restore(fd, profile, original, sent):
     """Put back every sent group whose live bytes differ from the pre-write status."""
     try:
         for group in reversed(sent):
-            header, body = _GROUPS[group]
+            _, body = _GROUPS[group]
             _require_same_device(fd, profile)
             status = _read_status(fd)
             if status[body] == original[body]:
                 continue
             expected = status.copy()
             expected[body] = original[body]
-            report = bytearray(_REPORT_LENGTH)
-            payload = header + original[body]
-            report[:len(payload)] = payload
+            report = _group_report(group, original)
             _require_same_device(fd, profile)
             if ioctl(fd, _HIDIOCSFEATURE_64, report, True) != len(report):
                 raise OSError("Incomplete restore request")

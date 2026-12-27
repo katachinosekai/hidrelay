@@ -84,8 +84,12 @@ class SimulatedSettingsDevice(unittest.TestCase):
             elif data[:2] == b"\x80\x02":
                 self.status[16:24] = data[2:10]
             else:
-                self.assertEqual(data[:5], b"\x80\x10\x39\x00\x07")
-                self.status[48:53] = data[5:10]
+                # As observed on the Alpha Ultimate: the 80 04 frame mirrors status
+                # bytes 46..59. Byte 46 and the high nibble of 57 are not taken from it.
+                self.assertEqual(data[:2], b"\x80\x04")
+                self.assertEqual(data[16:], bytes(48))
+                self.status[47:57] = data[3:13]
+                self.status[57] = (self.status[57] & 0xF0) | (data[13] & 0x0F)
         if self.change_other_setting:
             self.status[10] += 1
         maximum = int.from_bytes(self.status[2:4], "little")
@@ -186,9 +190,11 @@ class WheelbaseSettingsTest(SimulatedSettingsDevice):
         self.assertEqual(self.writes, [
             bytes.fromhex("8001 8403 6400 032b1a201c21 6e46c815") + bytes(48),
             bytes.fromhex("8002 8403 0a0902880564") + bytes(54),
-            bytes.fromhex("8010390007 d4e5149900") + bytes(54),
+            bytes.fromhex("8004 00ff d4e51499 000000 3c 0000 1347") + bytes(48),
         ])
         self.assertEqual(self.status[47], 0xFF)
+        self.assertEqual(self.status[51], 0x99)
+        self.assertEqual(self.status[55], 60)
 
     def test_captured_alpha_fields_can_be_changed_and_restored(self):
         baseline = bytes(self.status)
@@ -381,6 +387,92 @@ class WheelbaseSettingsTest(SimulatedSettingsDevice):
         with self.assertRaisesRegex(OSError, "preservation of related settings"):
             settings.apply_settings(snapshot, {"ff_strength": 80, "feedback_detail": 14, "filter_level": 7})
         self.assertEqual(len(self.writes), 2)
+
+
+# Live status captured from an Alpha Ultimate v195 (settings data only).
+CAPTURED_STATUS = bytes.fromhex(
+    "8106840364000319002000 0a64646464 8403090901000064 5a005a005a000000"
+    "64000000640000006400000064 0000ff 00000000000000 3c23001347 25329648"
+)
+FILTER_SET_FRAME = bytes.fromhex("8004 00ff 0000 0100 0000 003c 2300 1347") + bytes(48)
+FILTER_RESTORE_FRAME = bytes.fromhex("8004 00ff 0000 0000 0000 003c 2300 1347") + bytes(48)
+
+
+class FilterLevelFrameTest(SimulatedSettingsDevice):
+    def setUp(self):
+        super().setUp()
+        self.assertEqual(len(CAPTURED_STATUS), 64)
+        self.status = bytearray(CAPTURED_STATUS)
+
+    def test_captured_status_change_and_restore_send_the_confirmed_frames(self):
+        initial = settings.read_settings()
+        self.assertEqual(initial.values["filter_level"], 0)
+        changed = settings.apply_settings(initial, {"filter_level": 1})
+        self.assertEqual(changed.values, initial.values | {"filter_level": 1})
+        self.assertEqual(self.writes, [FILTER_SET_FRAME])
+        self.assertEqual(self.status, CAPTURED_STATUS[:50] + b"\x01" + CAPTURED_STATUS[51:])
+
+        restored = settings.apply_settings(changed, {"filter_level": 0})
+        self.assertEqual(restored, initial)
+        self.assertEqual(self.writes, [FILTER_SET_FRAME, FILTER_RESTORE_FRAME])
+        self.assertEqual(bytes(self.status), CAPTURED_STATUS)
+
+    def test_alpha_never_gets_the_80_10_frame(self):
+        initial = settings.read_settings()
+        settings.apply_settings(initial, {"filter_level": 20, "mechanical_damper": 40, "feedback_detail": 50})
+        self.assertEqual([packet[:2] for packet in self.writes], [b"\x80\x01", b"\x80\x02", b"\x80\x04"])
+        self.assertFalse(any(packet[1] == 0x10 for packet in self.writes))
+        self.assertNotIn(b"\x80\x10", [header[:2] for header, _ in settings._GROUPS.values()])
+
+    def test_frame_byte_2_is_zero_and_byte_13_keeps_only_the_low_nibble(self):
+        self.status[46] = 0x5A
+        self.status[57] = 0xB6
+        initial = settings.read_settings()
+        settings.apply_settings(initial, {"filter_level": 3})
+        frame, = self.writes
+        self.assertEqual(frame[:2], b"\x80\x04")
+        self.assertEqual(frame[2], 0)
+        self.assertEqual(frame[13], 0x06)
+        self.assertEqual(frame[6], 3)
+        self.assertEqual(frame[3:13], bytes(self.status[47:57]))
+        self.assertEqual(frame[14:16], CAPTURED_STATUS[58:60])
+        self.assertEqual(frame[16:], bytes(48))
+        # Readback checks those bytes and the device kept them as read.
+        self.assertEqual((self.status[46], self.status[57], self.status[55]), (0x5A, 0xB6, 0x3C))
+
+    def test_readback_rejects_a_changed_wireless_channel_or_shifter_byte(self):
+        for offset in (46, 55, 56, 57):
+            with self.subTest(offset=offset):
+                self.status = bytearray(CAPTURED_STATUS)
+                self.writes.clear()
+                initial = settings.read_settings()
+                emulate = self.feature_report
+
+                def drift(fd, request, data, mutate=None, offset=offset):
+                    result = emulate(fd, request, data, mutate)
+                    if request == settings._HIDIOCSFEATURE_64:
+                        self.status[offset] ^= 0x01
+                    return result
+
+                with (patch.object(settings, "ioctl", side_effect=drift),
+                      self.assertRaisesRegex(OSError, "preservation of related settings")):
+                    settings.apply_settings(initial, {"filter_level": 2})
+                self.assertEqual(len(self.writes), 1)
+
+    def test_other_groups_are_unchanged_by_the_filter_frame(self):
+        initial = settings.read_settings()
+        settings.apply_settings(initial, {"mechanical_damper": 33, "feedback_detail": 8})
+        self.assertEqual(self.writes, [
+            b"\x80\x01" + CAPTURED_STATUS[2:9] + b"\x21" + CAPTURED_STATUS[10:16] + bytes(48),
+            b"\x80\x02" + CAPTURED_STATUS[16:18] + b"\x08" + CAPTURED_STATUS[19:24] + bytes(54),
+        ])
+
+    def test_auto_restore_resends_the_original_filter_frame(self):
+        original = bytearray(CAPTURED_STATUS)
+        self.status[50] = 4
+        self.assertIn("restored automatically", settings._auto_restore(RAW_FD, PROFILE, original, [4]))
+        self.assertEqual(self.writes, [FILTER_RESTORE_FRAME])
+        self.assertEqual(bytes(self.status), CAPTURED_STATUS)
 
 
 if __name__ == "__main__":
