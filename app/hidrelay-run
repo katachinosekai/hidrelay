@@ -90,7 +90,7 @@ def parse_args(argv):
         description="Start or reuse the SIMAGIC bridge and run a foreground game command.",
         usage="%(prog)s [--trial] "
               "[--native-identity | --hide-physical | --virtual-identity] "
-              "[--gts-rpm {ac,f1,forza,dirt-rally-2,ea-wrc,outgauge} | --no-gts-rpm] "
+              "[--gts-rpm {ac,f1,forza,dirt-rally-2,ea-wrc,outgauge,custom} | --no-gts-rpm] "
               "[--gts-port PORT] [--gts-max-rpm RPM] "
               "-- COMMAND [ARG ...]",
         epilog="Without a force option, the game can use an existing bridge's settings. "
@@ -114,14 +114,15 @@ def parse_args(argv):
     wheel.add_argument("--virtual-identity", dest="wheel_mode", action="store_const", const="virtual",
                        help="Use the legacy virtual identity and leave the physical wheel visible")
     rpm = parser.add_mutually_exclusive_group()
-    rpm.add_argument("--gts-rpm", choices=("ac", "f1", "forza", "dirt-rally-2", "ea-wrc", "outgauge"),
+    rpm.add_argument("--gts-rpm", choices=("ac", "f1", "forza", "dirt-rally-2", "ea-wrc", "outgauge", "custom"),
                      help="Drive the GTS RPM LEDs from this game's telemetry (Assetto Corsa, F1, Forza, "
-                          "DiRT Rally 2.0, EA WRC (experimental), OutGauge); overrides automatic detection")
+                          "DiRT Rally 2.0, EA WRC (experimental), OutGauge) or from your own helper's "
+                          "JSON packets (custom, see docs/telemetry-input.md); overrides automatic detection")
     rpm.add_argument("--no-gts-rpm", action="store_true",
                      help="Turn off automatic game detection; RPM lights stay off")
     parser.add_argument("--gts-port", type=int, metavar="PORT",
                         help="Override the telemetry UDP port (defaults: ac 9996, f1/dirt-rally-2/ea-wrc "
-                             "20777, forza 5300, outgauge 4444)")
+                             "20777, forza 5300, outgauge 4444, custom 20800)")
     parser.add_argument("--gts-max-rpm", type=int, metavar="RPM",
                         help="Fallback redline when the game does not report one (1–30000 RPM)")
     parser.set_defaults(wheel_mode="native")

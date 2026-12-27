@@ -1,8 +1,9 @@
 """Loopback UDP RPM and driver assist telemetry for Assetto Corsa, F1, Forza, DiRT Rally 2.0,
-EA WRC and OutGauge (Live for Speed, BeamNG.drive)."""
+EA WRC, OutGauge (Live for Speed, BeamNG.drive) and custom helpers (docs/telemetry-input.md)."""
 
 import configparser
 from contextlib import contextmanager, suppress
+import json
 import os
 from pathlib import Path
 import re
@@ -146,7 +147,9 @@ def _ac_samples(stop, port, max_rpm, include_buttons):
 # reply. Each parser takes one datagram and returns (rpm, redline or None,
 # frozenset of active button labels) or None for anything malformed.
 # ---------------------------------------------------------------------------
-DEFAULT_PORTS = {"f1": 20777, "forza": 5300, "dirt-rally-2": 20777, "ea-wrc": 20777, "outgauge": 4444}
+CUSTOM_PORT = 20800
+DEFAULT_PORTS = {"f1": 20777, "forza": 5300, "dirt-rally-2": 20777, "ea-wrc": 20777, "outgauge": 4444,
+                 "custom": CUSTOM_PORT}
 PASSIVE_SOURCES = frozenset(DEFAULT_PORTS)
 _NO_BUTTONS = frozenset()
 
@@ -305,9 +308,56 @@ def _outgauge(packet):
     return rpm, None, frozenset(label for bit, label in _OUTGAUGE_BUTTONS if lights & bit)
 
 
+# Custom telemetry: one UTF-8 JSON object per datagram, documented in docs/telemetry-input.md.
+# Light names are the button labels the other readers report and the GTS output acts on.
+CUSTOM_MAX_PACKET = 512
+CUSTOM_LIGHTS = frozenset({"ABS", "Traction Control"})
+
+
+def _reject_constant(name):
+    raise ValueError(f"Non-finite number {name}")
+
+
+def _number(value):
+    # bool is an int subclass; JSON true/false must not pass as 1/0.
+    return value if type(value) in (int, float) else None
+
+
+def _custom(packet):
+    """Custom JSON packet: {"v": 1, "rpm": 6500, "redline": 8000, "lights": ["ABS"]}.
+
+    Datagrams over 512 bytes, invalid UTF-8 or JSON, non-objects, versions other
+    than 1, NaN/Infinity, booleans or other wrong types, and out-of-range values
+    are dropped. Unknown keys and unknown light names are ignored. Without a
+    redline the manual limit applies.
+    """
+    if len(packet) > CUSTOM_MAX_PACKET:
+        return None
+    try:
+        data = json.loads(packet.decode("utf-8"), parse_constant=_reject_constant)
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        return None
+    if type(data) is not dict or type(data.get("v")) is not int or data["v"] != 1:
+        return None
+    rpm = _number(data.get("rpm"))
+    rpm = None if rpm is None else _rpm_value(rpm)
+    if rpm is None:
+        return None
+    redline = None
+    if "redline" in data:
+        redline = _number(data["redline"])
+        redline = None if redline is None else _redline_value(redline)
+        if redline is None:
+            return None
+    lights = data.get("lights", [])
+    if type(lights) is not list or any(type(light) is not str for light in lights):
+        return None
+    return rpm, redline, CUSTOM_LIGHTS.intersection(lights)
+
+
 def _passive_parser(source):
     return {"f1": _F1Parser, "forza": lambda: _forza, "dirt-rally-2": lambda: _dirt_rally_2,
-            "ea-wrc": lambda: _ea_wrc, "outgauge": lambda: _outgauge}[source]()
+            "ea-wrc": lambda: _ea_wrc, "outgauge": lambda: _outgauge, "custom": lambda: _custom}[source]()
 
 
 def _passive_samples(stop, source, port, max_rpm, include_buttons):

@@ -120,6 +120,18 @@ class BridgeWindowTest(unittest.TestCase):
         self.assertEqual(shlex.split(command),
                          ["PROTON_LOG=1", str(runner), "--virtual-identity", "--balanced", "--", "%command%"])
 
+    def test_custom_telemetry_source_builds_command(self):
+        game = self.window.gts_rpm_game
+        index = game.findData("custom")
+        self.assertGreater(index, 1)
+        self.assertIn("20800", game.itemText(index))
+        self.assertIn("Automatic never picks it", self.window.rpm_help.accessibleDescription())
+        game.setCurrentIndex(index)
+        self.window.gts_max_rpm.setValue(8000)
+        words = shlex.split(self.window.command.text())
+        self.assertEqual(words[words.index("--gts-rpm"):words.index("--")],
+                         ["--gts-rpm", "custom", "--gts-max-rpm", "8000"])
+
     def test_rpm_launch_options_default_to_automatic_with_optional_fallback_redline(self):
         game = self.window.gts_rpm_game
         redline = self.window.gts_max_rpm

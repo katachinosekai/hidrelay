@@ -70,6 +70,7 @@ including [Nobara's Easy Anti-Cheat (EAC) kernel](https://wiki.nobaraproject.org
 
 [Wheelbase settings](COMMUNITY.md#wheelbase-settings)
 · [Lighting](COMMUNITY.md#lighting)
+· [Custom telemetry input](docs/telemetry-input.md)
 · [Development and diagnostics](docs/development.md)
 
 ## Trademarks

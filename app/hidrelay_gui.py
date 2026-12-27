@@ -63,6 +63,7 @@ GTS_RPM_OPTIONS = (
     ("DiRT Rally 2.0", "dirt-rally-2"),
     ("EA SPORTS WRC (experimental)", "ea-wrc"),
     ("OutGauge (LFS, BeamNG)", "outgauge"),
+    ("Custom telemetry (port 20800)", "custom"),
 )
 COMPATIBILITY_MODELS = tuple(base.name for base in BASES if base.protocol == "alpha")
 FFB_TIERS = ("verified", "experimental", "unavailable")
@@ -338,7 +339,9 @@ class BridgeWindow(QWidget):
             "and trigger supported button effects. Automatic picks the reader from the game's Steam ID "
             "(Assetto Corsa, F1 22-25, Forza Motorsport and Horizon 4/5, DiRT Rally 2.0, EA SPORTS WRC, "
             "BeamNG.drive) and leaves the lights off for other games; choose a game to force it, or Off. "
-            "All but Assetto Corsa need UDP telemetry switched on in the game's own settings.",
+            "All but Assetto Corsa need UDP telemetry switched on in the game's own settings. "
+            "Custom telemetry listens on 127.0.0.1 port 20800 for JSON packets from your own helper "
+            "(see docs/telemetry-input.md); Automatic never picks it.",
         )
         self.gts_max_rpm = QSpinBox()
         self.gts_max_rpm.setRange(0, 30000)
@@ -348,7 +351,8 @@ class BridgeWindow(QWidget):
         self.redline_label.setBuddy(self.gts_max_rpm)
         self.redline_help = InfoButton(
             "Fallback redline", "Sets the RPM that counts as 100% for the shift LEDs "
-            "when the car's redline is unavailable from the game's telemetry (always for OutGauge).",
+            "when the car's redline is unavailable from the game's telemetry (always for OutGauge, "
+            "and for custom packets without a redline).",
         )
         rpm_options = QHBoxLayout()
         rpm_options.addWidget(rpm_label)

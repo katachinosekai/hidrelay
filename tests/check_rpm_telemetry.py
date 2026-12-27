@@ -1,5 +1,7 @@
 """Check the Assetto Corsa telemetry wire layout and local UDP transport."""
 
+import importlib.util
+import json
 import os
 from pathlib import Path
 import socket
@@ -9,7 +11,22 @@ from threading import Event
 import unittest
 from unittest.mock import patch
 
+import gts_rpm
 import rpm_telemetry as telemetry
+
+
+EXAMPLE = Path(__file__).resolve().parents[1] / "examples" / "send_telemetry.py"
+
+
+def load_example():
+    spec = importlib.util.spec_from_file_location("send_telemetry_example", EXAMPLE)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def custom_packet(**fields):
+    return json.dumps({"v": 1, **fields}).encode()
 
 
 def ac_handshake(car, pad="%"):
@@ -253,6 +270,75 @@ class PassiveParserTest(unittest.TestCase):
             self.assertIsNone(telemetry._outgauge(packet))
 
 
+class CustomTelemetryTest(unittest.TestCase):
+    def test_valid_packets(self):
+        parse = telemetry._custom
+        self.assertEqual(parse(custom_packet(rpm=6500, redline=8000, lights=["ABS"])),
+                         (6500, 8000, frozenset({"ABS"})))
+        self.assertEqual(parse(custom_packet(rpm=6499.6)), (6500, None, frozenset()))
+        self.assertEqual(parse(custom_packet(rpm=0, lights=[])), (0, None, frozenset()))
+        self.assertEqual(parse(custom_packet(rpm=30000, redline=30000.0)), (30000, 30000, frozenset()))
+        self.assertEqual(parse(" {\"rpm\": 5000, \"v\": 1} ".encode()), (5000, None, frozenset()))
+
+    def test_unknown_keys_and_light_names_are_ignored(self):
+        packet = custom_packet(rpm=4000, gear=3, extra={"a": [1]},
+                               lights=["Traction Control", "Pit Limiter", "abs", "ABS", "DRS"])
+        self.assertEqual(telemetry._custom(packet), (4000, None, frozenset({"ABS", "Traction Control"})))
+
+    def test_light_names_match_the_gts_output(self):
+        self.assertEqual(telemetry.CUSTOM_LIGHTS, frozenset(gts_rpm._BUTTON_BITS))
+
+    def test_size_limit(self):
+        base = custom_packet(rpm=4000, pad="")
+        exact = custom_packet(rpm=4000, pad="x" * (512 - len(base)))
+        self.assertEqual(len(exact), 512)
+        self.assertEqual(telemetry._custom(exact), (4000, None, frozenset()))
+        self.assertIsNone(telemetry._custom(custom_packet(rpm=4000, pad="x" * (513 - len(base)))))
+
+    def test_malformed_packets_are_dropped(self):
+        bad = [
+            b"", b"junk", b"{", b"\xff\xfe", "{\"v\":1,\"rpm\":1}".encode("utf-16"),
+            b"[1, 2]", b"1", b"null", b'"rpm"', b"[" * 400 + b"]" * 100,
+            b'{"rpm": 4000}', b'{"v": 2, "rpm": 4000}', b'{"v": "1", "rpm": 4000}',
+            b'{"v": 1.0, "rpm": 4000}', b'{"v": true, "rpm": 4000}',
+            b'{"v": 1}', b'{"v": 1, "rpm": null}', b'{"v": 1, "rpm": "4000"}', b'{"v": 1, "rpm": [4000]}',
+            b'{"v": 1, "rpm": -1}', b'{"v": 1, "rpm": 30001}', b'{"v": 1, "rpm": 1e400}',
+            b'{"v": 1, "rpm": NaN}', b'{"v": 1, "rpm": Infinity}', b'{"v": 1, "rpm": -Infinity}',
+            b'{"v": 1, "rpm": true}', b'{"v": 1, "rpm": false}',
+            b'{"v": 1, "rpm": 4000, "redline": 0}', b'{"v": 1, "rpm": 4000, "redline": 30001}',
+            b'{"v": 1, "rpm": 4000, "redline": null}', b'{"v": 1, "rpm": 4000, "redline": true}',
+            b'{"v": 1, "rpm": 4000, "redline": NaN}', b'{"v": 1, "rpm": 4000, "redline": "8000"}',
+            b'{"v": 1, "rpm": 4000, "lights": "ABS"}', b'{"v": 1, "rpm": 4000, "lights": ["ABS", 1]}',
+            b'{"v": 1, "rpm": 4000, "lights": {"ABS": true}}', b'{"v": 1, "rpm": 4000, "lights": null}',
+        ]
+        for packet in bad:
+            with self.subTest(packet=packet[:40]):
+                self.assertIsNone(telemetry._custom(packet))
+
+    def test_source_validation(self):
+        self.assertEqual(telemetry.DEFAULT_PORTS["custom"], 20800)
+        self.assertIn("custom", telemetry.PASSIVE_SOURCES)
+        others = {port for source, port in telemetry.DEFAULT_PORTS.items() if source != "custom"}
+        self.assertNotIn(telemetry.CUSTOM_PORT, others | {telemetry.AC_PORT})
+        stop = Event()
+        stop.set()
+        calls = []
+        with patch.object(telemetry, "_passive_samples", lambda *args: iter(calls.append(args[1:4]) or ())):
+            for kwargs in ({}, {"port": 1, "max_rpm": 1}, {"port": 65535, "max_rpm": 30000}):
+                self.assertEqual(list(telemetry.rpm_samples("custom", stop, **kwargs)), [])
+        self.assertEqual(calls, [("custom", 20800, None), ("custom", 1, 1), ("custom", 65535, 30000)])
+        for kwargs in ({"port": 0}, {"port": 65536}, {"port": "20800"}, {"max_rpm": 0},
+                       {"max_rpm": 30001}, {"max_rpm": 8000.0}, {"max_rpm": True}):
+            with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                list(telemetry.rpm_samples("custom", stop, **kwargs))
+
+    def test_example_packets_parse(self):
+        example = load_example()
+        self.assertEqual(example.HOST, "127.0.0.1")
+        self.assertEqual(telemetry._custom(example.packet(7000.4, 8000, ["ABS"])), (7000, 8000, frozenset({"ABS"})))
+        self.assertEqual(telemetry._custom(example.packet(900)), (900, None, frozenset()))
+
+
 class PassiveSocketTest(unittest.TestCase):
     def free_port(self):
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
@@ -282,6 +368,34 @@ class PassiveSocketTest(unittest.TestCase):
         next(stream)
         self.send(port, outgauge_packet(4000))
         self.assertIsNone(next(stream))
+        stop.set()
+
+    def test_custom_stream_from_example_sender(self):
+        example = load_example()
+        port, stop = self.free_port(), Event()
+        stream = telemetry.rpm_samples("custom", stop, port=port, max_rpm=7000, include_buttons=True)
+        self.addCleanup(stream.close)
+        self.assertIsNone(next(stream))  # bound, idle
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
+            sender.sendto(b'{"v": 1, "rpm": NaN}', ("127.0.0.1", port))
+            example.send(sender, port, 5000, 8000, ["Traction Control"])
+            example.send(sender, port, 3000)
+        samples = [next(stream) for _ in range(3)]
+        self.assertIn((5000, 8000, frozenset({"Traction Control"})), samples)
+        self.assertIn((3000, 7000, frozenset()), samples)
+        stop.set()
+        self.assertEqual(list(stream), [])
+
+    def test_custom_stream_without_buttons_needs_a_redline(self):
+        example = load_example()
+        port, stop = self.free_port(), Event()
+        stream = telemetry.rpm_samples("custom", stop, port=port)
+        self.addCleanup(stream.close)
+        next(stream)
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
+            example.send(sender, port, 3000)
+            example.send(sender, port, 6000, 8000)
+        self.assertEqual([next(stream) for _ in range(2)], [None, (6000, 8000)])
         stop.set()
 
     def test_forza_stream_and_manual_limit_validation(self):

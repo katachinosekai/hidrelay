@@ -53,7 +53,7 @@ class SupportDocsTest(unittest.TestCase):
                     self.assertNotIn(word, bases + rims)
 
     def test_relative_links_and_anchors_resolve(self):
-        for guide in GUIDES:
+        for guide in GUIDES + (ROOT / "docs/telemetry-input.md",):
             for target in LINK.findall(guide.read_text(encoding="utf-8")):
                 if re.match(r"[a-z]+:", target):
                     continue
@@ -63,6 +63,13 @@ class SupportDocsTest(unittest.TestCase):
                     self.assertTrue(linked.exists(), target)
                     if fragment and linked.suffix == ".md":
                         self.assertIn(fragment, anchors(linked))
+
+    def test_custom_telemetry_guide_is_linked_and_documents_the_packet(self):
+        for guide in GUIDES:
+            self.assertIn("](docs/telemetry-input.md)", guide.read_text(encoding="utf-8"))
+        text = (ROOT / "docs/telemetry-input.md").read_text(encoding="utf-8")
+        for needle in ("20800", "127.0.0.1", "512 bytes", '"v": 1', "--gts-rpm custom", "byte 16", "byte 44"):
+            self.assertIn(needle, text)
 
 
 if __name__ == "__main__":

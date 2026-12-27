@@ -434,6 +434,12 @@ class SteamRunnerTest(unittest.TestCase):
         self.assertEqual(self.wait_for("rpm-started")[1][0], "forza")
         self.assertNotIn(b"RPM lights:", result.stderr)
 
+    def test_custom_rpm_source_is_selectable_with_port(self):
+        self.env["SteamAppId"] = "244210"
+        result = self.run_wrapper("--gts-rpm", "custom", "--gts-port", "20801", "--gts-max-rpm", "8000")
+        self.assertEqual(result.returncode, 17, result.stderr)
+        self.assertEqual(self.wait_for("rpm-started")[1], ["custom", 8000, 20801])
+
     def test_no_gts_rpm_turns_detection_off(self):
         self.env["SteamAppId"] = "244210"
         result = self.run_wrapper("--no-gts-rpm")
@@ -446,7 +452,7 @@ class SteamRunnerTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         text = result.stdout.decode()
         self.assertIn("--no-gts-rpm", text)
-        self.assertIn("{ac,f1,forza,dirt-rally-2,ea-wrc,outgauge}", text)
+        self.assertIn("{ac,f1,forza,dirt-rally-2,ea-wrc,outgauge,custom}", text)
         self.assertNotIn("--gts-rpm ac ", text)
         self.assertIn("SteamAppId", text)
         self.assertIn("UDP telemetry", text)

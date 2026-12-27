@@ -285,6 +285,9 @@ leave the lights off, and the launch log says
 | BeamNG.drive | 284160 | `outgauge` | OutGauge (port 4444) |
 
 Live for Speed is not on Steam, so choose **OutGauge** by hand for it.
+For other games, your own helper program can send RPM, redline, and ABS or
+Traction Control state to HIDRelay: choose **Custom telemetry (port 20800)**
+(`--gts-rpm custom`) and see [Custom telemetry input](docs/telemetry-input.md).
 Keep SimPro closed during the game.
 
 The bridge uses the GTS's saved thresholds and clears the rev bar when
