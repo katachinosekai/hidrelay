@@ -13,14 +13,22 @@ including [Nobara's Easy Anti-Cheat (EAC) kernel](https://wiki.nobaraproject.org
 · [Setup guide](COMMUNITY.md)
 · [Release notes](https://github.com/katachinosekai/hidrelay/releases/latest)
 
+## Wheelbase support
+
+- **Alpha series** — Force feedback, wheelbase settings and lighting were
+  physically tested on the Alpha Ultimate. The Alpha and Alpha Mini work
+  the same way after you accept a "not physically tested" warning.
+- **EVO series** (EVO Sport, EVO, EVO Pro, EVO Ultra) — Recognized, with no
+  force feedback; their protocol is not validated.
+
 ## Wheel support
 
-- **Alpha Ultimate** — Force feedback verified on the tested USB layout.
-  Wheelbase settings were tested on firmware v195. Lighting was tested on
-  a GTS Leather wheel; other GTS wheels are checked before every change.
-  GTC, FX Pro and FX rims can edit lighting behind an untested warning.
-- **Alpha and Alpha Mini** — The bridge enables full force feedback when
-  the wheel's USB output layout matches.
+- **GTS** — Buttons, live diagram and lighting tested on a real GTS.
+- **GTC, FX Pro, FX** — Button diagrams. Lighting is editable behind the
+  untested warning; FX logo lighting needs a capture.
+- **GT Neo, Neo X** — Button diagrams. Lighting needs a
+  [rim capture](COMMUNITY.md#sharing-a-rim-capture).
+- **GT1, GT4** — Button diagrams. Lighting is set on the rim itself.
 
 ## Games tested
 

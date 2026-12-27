@@ -12,7 +12,7 @@ from unittest.mock import patch
 from PySide6.QtCore import QProcess, Qt
 from PySide6.QtWidgets import QApplication, QLabel, QMessageBox, QTabWidget
 
-from hidrelay_gui import BridgeWindow, IDENTIFICATION_ERROR, bridge_log_status, main, steam_command
+from hidrelay_gui import BridgeWindow, IDENTIFICATION_ERROR, bridge_log_status, main, probe_arguments, steam_command
 from setup_requirements import WheelConnection
 
 
@@ -307,6 +307,37 @@ class BridgeWindowTest(unittest.TestCase):
                       self.window.log.toPlainText())
         self.window.stop_button.click()
         self.wait_for(lambda: self.window.status.text() == "Stopped")
+
+    def test_default_force_choice_is_the_same_for_every_alpha_series_base(self):
+        bases = (("Alpha Ultimate", "alpha_ultimate", "verified"), ("Alpha", "alpha", "experimental"),
+                 ("Alpha Mini", "alpha_mini", "experimental"))
+        for model, family, tier in bases:
+            with self.subTest(model=model):
+                self.write_probe(dict(self.report, model=model, family=family, ffb_tier=tier,
+                                      verified=tier == "verified"))
+                self.check_wheel()
+                if tier == "experimental":
+                    # Not accepted: the bridge stays blocked, as before.
+                    self.assertTrue(self.window.experimental_ffb.isVisible())
+                    self.assertFalse(self.window.start_button.isEnabled())
+                    self.allow_experimental()
+                self.assertTrue(self.window.start_button.isEnabled())
+                self.assertEqual(self.window.force.currentIndex(), 0)
+                self.assertIsNone(self.window.force.currentData())
+                self.assertEqual([self.window.force.itemData(index) for index in range(self.window.force.count())],
+                                 [None, "--trial"])
+                self.assertEqual(shlex.split(self.window.command.text()), [str(self.runner), "--", "%command%"])
+                self.assertEqual(probe_arguments(self.probe, "--native-identity", self.window.force.currentData()),
+                                 [str(self.probe), "--gui-session", "--live", "--grab", "--timeout", "0",
+                                  "--dkms-force", "--native-identity"])
+                self.window.start_button.click()
+                self.wait_for(lambda: self.window.status.text() == "Ready")
+                log = self.window.log.toPlainText()
+                self.assertIn("--dkms-force --native-identity", log)
+                self.assertNotIn("--alpha-trial", log)
+                self.window.stop_button.click()
+                self.wait_for(lambda: self.window.status.text() == "Stopped")
+                self.window.log.clear()
 
     def test_wheel_check_preserves_the_optional_gain_limit(self):
         self.window.force.setCurrentIndex(self.window.force.findData("--trial"))

@@ -165,8 +165,9 @@ def wait_for_ready(bridge, ready_fd, interrupted):
 
 
 def effective_force_mode(requested, profile):
+    # Without the saved local gain setting, use the normal default mode, not the bounded trial.
     if requested is ForceMode.ALPHA_LOCAL and not local_gain_enabled(profile.diagnostics()):
-        return ForceMode.ALPHA_TRIAL
+        return ForceMode.NATIVE
     return requested
 
 
@@ -310,7 +311,7 @@ def main():
                 profile = select_wheel()
             except (OSError, ValueError) as error:
                 raise ValueError(f"{error}. Run wheel_probe.py --compatibility-report for details") from error
-            if not profile.trial_allowed or (args.force_mode is ForceMode.BALANCED and not profile.verified):
+            if not profile.trial_allowed:
                 raise ValueError(f"{profile.model} has no compatible output layout for this mode. "
                                  "Run wheel_probe.py --compatibility-report for details")
             if not ffb_tier_allowed(profile):

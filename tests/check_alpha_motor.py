@@ -61,19 +61,35 @@ class AlphaTrialTest(unittest.TestCase):
         self.assertEqual([p[1:4] for p in output.reports[-2:]],
                          [b"\x0a\x01\x03", b"\x0a\x05\x03"])
 
-    def test_compatible_profile_can_use_native_or_legacy_trial_output(self):
-        profile = experimental_profile()
-        with (tempfile.TemporaryDirectory() as config,
-              patch.dict(os.environ, {"XDG_CONFIG_HOME": config}),
-              patch("motor.select_wheel", return_value=profile)):
-            with self.assertRaisesRegex(ValueError, "experimental"):
-                output_profile(EVENT, alpha_trial=True)
-            set_experimental_ffb(LOCAL_PROFILE, True)
-            self.assertIs(output_profile(EVENT, alpha_trial=True), profile)
-            self.assertIs(output_profile(EVENT, alpha_trial=False, native=True), profile)
-            with patch("motor.os.open") as open_raw, self.assertRaisesRegex(ValueError, "ineligible"):
-                HidOutput(EVENT, expected_usb=USB)
-            open_raw.assert_not_called()
+    def test_untested_alpha_series_profiles_use_every_mode_after_the_opt_in(self):
+        for model in ("Alpha", "Alpha Mini"):
+            report = dict(LOCAL_PROFILE, model=model)
+            profile = experimental_profile(model=model, diagnostics=lambda report=report: report)
+            with (self.subTest(model=model), tempfile.TemporaryDirectory() as config,
+                  patch.dict(os.environ, {"XDG_CONFIG_HOME": config}),
+                  patch("motor.select_wheel", return_value=profile)):
+                # Not accepted: refused in every mode, as before.
+                for options in ({"alpha_trial": True}, {"alpha_trial": False, "native": True},
+                                {"alpha_trial": False}):
+                    with self.assertRaisesRegex(ValueError, "experimental"):
+                        output_profile(EVENT, **options)
+                set_experimental_ffb(report, True)
+                # Accepted: the default (native), balanced and the explicit trial all open,
+                # exactly as on the Alpha Ultimate.
+                self.assertIs(output_profile(EVENT, alpha_trial=False, native=True), profile)
+                self.assertIs(output_profile(EVENT, alpha_trial=False), profile)
+                self.assertIs(output_profile(EVENT, alpha_trial=True), profile)
+                set_experimental_ffb(report, False)
+                with self.assertRaisesRegex(ValueError, "experimental"):
+                    output_profile(EVENT, alpha_trial=False, native=True)
+
+    def test_verified_profile_needs_no_opt_in_in_any_mode(self):
+        profile = experimental_profile(model="Alpha Ultimate", verified=True, experimental=False,
+                                       ffb=SimpleNamespace(tier="verified", reason="Verified."))
+        with patch("motor.select_wheel", return_value=profile):
+            for options in ({"alpha_trial": True}, {"alpha_trial": False, "native": True},
+                            {"alpha_trial": False}):
+                self.assertIs(output_profile(EVENT, **options), profile)
 
     def test_incompatible_layout_cannot_open_even_during_trial(self):
         profile = SimpleNamespace(verified=False, trial_allowed=False, raw_path=RAW)
@@ -166,13 +182,15 @@ class AlphaTrialTest(unittest.TestCase):
                             source.return_value.fd = event.fileno()
                             source.return_value.capabilities.return_value = {}
                             self.assertEqual(wheel_probe.main(), 0)
-                            self.assertEqual(fake_motor.call_args.kwargs["native"], enabled)
+                            # Without the saved setting, the normal default mode runs, not the trial.
+                            self.assertTrue(fake_motor.call_args.kwargs["native"])
+                            self.assertFalse(fake_motor.call_args.kwargs["alpha_trial"])
                             # The experimental-tier Alpha Mini keeps sine and teardown off by default.
                             self.assertFalse(fake_motor.call_args.kwargs["sine"])
                             self.assertFalse(fake_motor.call_args.kwargs["teardown"])
                             self.assertEqual(hid.call_args.kwargs["local_gain"], enabled)
-                            self.assertEqual(hid.call_args.kwargs["alpha_trial"], not enabled)
-                            hid.return_value.base_strength.assert_not_called()
+                            self.assertFalse(hid.call_args.kwargs["alpha_trial"])
+                            self.assertEqual(hid.call_args.kwargs["native"], not enabled)
                     finally:
                         os.close(ready_read)
                         os.close(lifetime_write)

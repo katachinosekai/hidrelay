@@ -192,9 +192,11 @@ def destroy_report(block):
 
 def output_profile(event_path, *, alpha_trial, local_gain=False, native=False):
     profile = select_wheel(event_path)
-    eligible = profile.trial_allowed if alpha_trial or native else profile.verified
+    # Every force mode has the same eligibility on every Alpha-series base: the validated
+    # output layout and raw node, plus the experimental opt-in on bases not physically tested.
+    eligible = profile.trial_allowed
     if local_gain:
-        eligible = profile.trial_allowed and local_gain_enabled(profile.diagnostics())
+        eligible = eligible and local_gain_enabled(profile.diagnostics())
     if eligible and not ffb_tier_allowed(profile):
         raise ValueError(f"{profile.ffb.reason} Enable experimental force feedback for this wheelbase first.")
     if not eligible or profile.raw_path is None:

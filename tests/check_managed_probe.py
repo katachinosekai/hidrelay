@@ -202,7 +202,7 @@ class ManagedProbeTest(unittest.TestCase):
             (["--dkms-force", "--trial"], False, ForceMode.DKMS_TRIAL),
             (["--steering-only"], False, ForceMode.STEERING_ONLY),
             (["--alpha-trial"], False, ForceMode.ALPHA_TRIAL),
-            (["--alpha-local"], False, ForceMode.ALPHA_TRIAL),
+            (["--alpha-local"], False, ForceMode.NATIVE),
             (["--alpha-local"], True, ForceMode.ALPHA_LOCAL),
         ):
             with (self.subTest(flags=flags, local_gain=local_gain),

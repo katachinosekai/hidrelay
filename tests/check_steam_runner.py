@@ -86,7 +86,7 @@ def select_wheel():
     usb = root / "selected-usb"
     verified = os.environ.get("RUNNER_UNVERIFIED") != "1"
     layout_matches = os.environ.get("RUNNER_TRIAL_ALLOWED", "1" if verified else "0") == "1"
-    report = dict(model="Alpha Mini", usb_id="0483:0522", usb_revision="0210",
+    report = dict(model=os.environ.get("RUNNER_MODEL", "Alpha Mini"), usb_id="0483:0522", usb_revision="0210",
                   descriptor_sha256=os.environ.get("RUNNER_DESCRIPTOR", "a" * 64),
                   verified=verified, trial_allowed=layout_matches, output_matches=layout_matches)
     tier = "verified" if verified else ("experimental" if layout_matches else "unavailable")
@@ -231,8 +231,8 @@ class SteamRunnerTest(unittest.TestCase):
         for name in ("SteamAppId", "SteamGameId"):
             self.env.pop(name, None)
 
-    def opt_in_experimental(self, descriptor="a" * 64, enabled=True):
-        report = dict(model="Alpha Mini", usb_id="0483:0522", usb_revision="0210",
+    def opt_in_experimental(self, descriptor="a" * 64, enabled=True, model="Alpha Mini"):
+        report = dict(model=model, usb_id="0483:0522", usb_revision="0210",
                       descriptor_sha256=descriptor, ffb_tier="experimental")
         with patch.dict(os.environ, {"XDG_CONFIG_HOME": self.env["XDG_CONFIG_HOME"]}):
             set_experimental_ffb(report, enabled)
@@ -538,26 +538,28 @@ class SteamRunnerTest(unittest.TestCase):
             self.assertEqual(result.returncode, 17, result.stderr)
             bridge = self.wait_for("bridge")
             self.assertIn(expected_flag, bridge)
-            self.assertNotIn("--dkms-force", bridge)
+            self.assertNotIn("--alpha-trial", bridge)
+            self.assertEqual("--dkms-force" in bridge, expected_flag == "--dkms-force")
             self.assertTrue(self.wait_for("hide-physical"))
 
+        # Without the saved local gain setting, the normal default mode runs, not the bounded trial.
         with patch.dict(os.environ, {"XDG_CONFIG_HOME": self.env["XDG_CONFIG_HOME"]}):
-            launch_expect("--alpha-trial")
+            launch_expect("--dkms-force")
             set_local_gain(report, True)
             launch_expect("--alpha-local")
             self.env["RUNNER_DESCRIPTOR"] = "b" * 64
             self.opt_in_experimental("b" * 64)
-            launch_expect("--alpha-trial")
+            launch_expect("--dkms-force")
             del self.env["RUNNER_DESCRIPTOR"]
             set_local_gain(report, False)
-            launch_expect("--alpha-trial")
+            launch_expect("--dkms-force")
 
     def test_alpha_local_reuse_checks_saved_setting(self):
         self.env.update(RUNNER_TRIAL_ALLOWED="1", RUNNER_UNVERIFIED="1", RUNNER_REUSE_FORCE="alpha-local")
         self.opt_in_experimental()
         manual = self.start_manual_bridge()
         self.assert_mode_mismatch(self.run_wrapper("--alpha-local"), "Alpha local mode (game-controlled gain)",
-                                  "Alpha compatibility trial (bounded output)")
+                                  "native force feedback")
         report = dict(model="Alpha Mini", usb_id="0483:0522", usb_revision="0210",
                       descriptor_sha256="a" * 64, verified=False,
                       trial_allowed=True, output_matches=True)
@@ -576,6 +578,47 @@ class SteamRunnerTest(unittest.TestCase):
         self.assertEqual(result.returncode, 17, result.stderr)
         self.assertIn("--dkms-force", self.wait_for("bridge"))
         self.assertTrue(self.wait_for("bridge-stopped"))
+
+    def test_untested_alpha_series_bases_match_the_alpha_ultimate_after_opt_in(self):
+        self.env.update(RUNNER_TRIAL_ALLOWED="1", RUNNER_UNVERIFIED="1")
+        modes = (((), ["--dkms-force"]), (("--balanced",), []),
+                 (("--trial",), ["--dkms-force", "--trial"]), (("--alpha-trial",), ["--alpha-trial"]))
+        for model in ("Alpha", "Alpha Mini"):
+            self.env["RUNNER_MODEL"] = model
+            for args, flags in modes:
+                with self.subTest(model=model, args=args, opted_in=False):
+                    self.opt_in_experimental(model=model, enabled=False)
+                    result = self.run_wrapper(*args)
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    self.assertIn(b"Enable experimental force", result.stderr)
+                    self.assertFalse((self.root / "bridge").exists())
+                with self.subTest(model=model, args=args, opted_in=True):
+                    self.opt_in_experimental(model=model)
+                    result = self.run_wrapper(*args)
+                    self.assertEqual(result.returncode, 17, result.stderr)
+                    bridge = self.wait_for("bridge")
+                    mode_flags = [flag for flag in bridge
+                                  if flag in ("--dkms-force", "--trial", "--alpha-trial", "--alpha-local")]
+                    self.assertEqual(mode_flags, flags)
+                    self.assertTrue(self.wait_for("bridge-stopped"))
+                    for name in ("bridge", "bridge-stopped", "game"):
+                        (self.root / name).unlink(missing_ok=True)
+
+    def test_verified_and_untested_bases_share_the_default_bridge_flags(self):
+        flags = {}
+        for model, unverified in (("Alpha Ultimate", "0"), ("Alpha", "1")):
+            self.env.update(RUNNER_MODEL=model, RUNNER_UNVERIFIED=unverified, RUNNER_TRIAL_ALLOWED="1")
+            self.opt_in_experimental(model=model)
+            result = self.run_wrapper()
+            self.assertEqual(result.returncode, 17, result.stderr)
+            flags[model] = [flag for flag in self.wait_for("bridge") if flag.startswith("--")
+                            and flag not in ("--log-file", "--device", "--expected-usb", "--ready-fd",
+                                             "--lifetime-fd", "--timeout")]
+            self.assertTrue(self.wait_for("bridge-stopped"))
+            for name in ("bridge", "bridge-stopped", "game"):
+                (self.root / name).unlink(missing_ok=True)
+        self.assertEqual(flags["Alpha"], flags["Alpha Ultimate"])
+        self.assertIn("--dkms-force", flags["Alpha"])
 
     def test_experimental_profile_requires_explicit_opt_in(self):
         self.env.update(RUNNER_TRIAL_ALLOWED="1", RUNNER_UNVERIFIED="1")

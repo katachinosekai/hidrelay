@@ -594,7 +594,11 @@ def main():
                 if args.bench:
                     baseline = bench_center(source)
                 local_gain = args.alpha_local and local_gain_enabled(profile.diagnostics())
-                alpha_trial = alpha_trial or (args.alpha_local and not local_gain)
+                if args.alpha_local and not local_gain:
+                    # Without the saved local gain setting, use the normal default mode,
+                    # not the bounded trial.
+                    logging.info("Local gain is not enabled for this wheelbase; using normal force feedback.")
+                    args.dkms_force = True
                 if lifetime_fd is not None and supervisor.poll(0):
                     raise KeyboardInterrupt
                 output_options = dict(alpha_trial=alpha_trial, local_gain=local_gain,

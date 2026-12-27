@@ -59,6 +59,10 @@ as an unrecognized SIMAGIC device.
   validated layout are experimental and need an explicit opt-in, saved per
   descriptor: the GUI checkbox, or
   `python3 app/wheel_probe.py --experimental-ffb on` (`off` withdraws it).
+  After the opt-in, every force mode, including the default, works as on the
+  Alpha Ultimate, with the same force budget, caps, watchdog, pulses and
+  identity checks. Only sine effects and teardown reports stay off by default
+  (see below). `--trial` and `--alpha-trial` remain explicit options.
   EVO-series bases never receive force feedback.
 - **Settings.** Untested Alpha-series models show only the fields whose
   encoding is known for every Alpha base. After a one-time "not physically

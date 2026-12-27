@@ -1,10 +1,27 @@
 # HIDRelay community guide
 
 This guide covers [HIDRelay 0.3.0](https://github.com/katachinosekai/hidrelay/releases/tag/v0.3.0)
-for Linux x86-64. The bridge detects original
-SIMAGIC Alpha, Alpha Mini, and Alpha Ultimate wheelbases in normal USB mode.
-Force feedback was verified on the Alpha Ultimate. A matching USB output
-layout is required for full force feedback.
+for Linux x86-64. The bridge works with SIMAGIC wheelbases in normal USB
+mode.
+
+## Wheelbase support
+
+- **Alpha series** — Force feedback, wheelbase settings and lighting were
+  physically tested on the Alpha Ultimate. The Alpha and Alpha Mini work
+  the same way after you accept a "not physically tested" warning, once per
+  wheelbase. Force feedback needs a USB output layout that matches the
+  tested one.
+- **EVO series** (EVO Sport, EVO, EVO Pro, EVO Ultra) — Recognized, with no
+  force feedback; their protocol is not validated.
+
+## Wheel support
+
+- **GTS** — Buttons, live diagram and lighting tested on a real GTS.
+- **GTC, FX Pro, FX** — Button diagrams. Lighting is editable behind the
+  untested warning; FX logo lighting needs a capture.
+- **GT Neo, Neo X** — Button diagrams. Lighting needs a
+  [rim capture](#sharing-a-rim-capture).
+- **GT1, GT4** — Button diagrams. Lighting is set on the rim itself.
 
 ## Set up requirements
 

@@ -355,7 +355,8 @@ class VirtualWheelRequests(unittest.TestCase):
         parser = build_parser()
         verified = SimpleNamespace(verified=True, model="Alpha Ultimate")
         experimental = SimpleNamespace(verified=False, model="Alpha Mini")
-        for profile, expected in ((verified, True), (None, True), (experimental, False)):
+        alpha = SimpleNamespace(verified=False, model="Alpha")
+        for profile, expected in ((verified, True), (None, True), (experimental, False), (alpha, False)):
             with self.subTest(profile=profile):
                 args = parser.parse_args([])
                 self.assertIsNone(args.sine_effects)

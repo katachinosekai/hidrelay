@@ -42,7 +42,8 @@ FORCE_TOOLTIPS = {
     None: "Uses full-range force feedback with gain controlled by the game.",
     "--trial": "Full-range force feedback with a temporary 20% wheelbase gain ceiling.",
 }
-FORCE_DEFAULT_HINT = "Full force feedback is the default for compatible Alpha wheelbases."
+FORCE_DEFAULT_HINT = ("Full force feedback is the default for every Alpha-series wheelbase. "
+                      "Models not physically tested need the experimental opt-in first.")
 PROTON_OPTIONS = (
     ("Logging", "PROTON_LOG=1", "Write a Proton log for this Steam game."),
     ("OpenGL fallback (WineD3D)", "PROTON_USE_WINED3D=1",
