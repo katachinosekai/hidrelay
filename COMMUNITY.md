@@ -296,30 +296,6 @@ folder. To install updates from inside the app, first run `./install.sh`
 and use the managed launcher under `~/.local/bin/`. The installer runs under
 your account.
 
-## Coming from Simagic Bridge
-
-HIDRelay was previously named Simagic Bridge. Simagic Bridge 0.2.x cannot
-install this release from its Updates tab: download the archive, extract it,
-and run `./install.sh` once. Later updates work from the Updates tab again.
-The installer uses `~/.local/share/hidrelay/`, creates
-`~/.local/bin/hidrelay-gui` and `~/.local/bin/hidrelay-run`, and points the
-old `simagic-ffb-gui` and `simagic-ffb-run` launchers at HIDRelay. The old
-`~/.local/share/assetto-corsa-ffb/` folder is left unchanged.
-
-- Steam launch options that use `$HOME/.local/bin/simagic-ffb-run` keep
-  working for one more release and print a deprecation note in the game's
-  log. Replace `simagic-ffb-run` with `hidrelay-run` when convenient.
-- On first start, HIDRelay copies presets, backups, and lighting data from
-  `~/.config/assetto-corsa-ffb/` to `~/.config/hidrelay/`, and logs from
-  `~/.local/state/assetto-corsa-ffb/` and `~/.local/state/simagic-bridge/`
-  to `~/.local/state/hidrelay/`. Existing files are never overwritten. Each
-  old folder is kept and receives a `.migrated-to-hidrelay` note. To preview
-  the copy, run `python3 app/app_dirs.py --dry-run` from the bundle.
-- The device permissions package and udev rule files keep their
-  `simagic-bridge` names, so existing device access keeps working. Setup
-  offers to replace the older rule that let every local account use the
-  wheel, as described in [Allow device access](#allow-device-access).
-
 ## Runtime requirements
 
 - Linux x86-64 with system Python 3, PySide6, and Python evdev.
