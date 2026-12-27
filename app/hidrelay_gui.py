@@ -350,7 +350,7 @@ class BridgeWindow(QWidget):
             "BeamNG.drive) and leaves the lights off for other games; choose a game to force it, or Off. "
             "All but Assetto Corsa need UDP telemetry switched on in the game's own settings. "
             "Custom telemetry listens on 127.0.0.1 port 20800 for JSON packets from your own helper "
-            "(see docs/telemetry-input.md); Automatic never picks it.",
+            "(format: github.com/katachinosekai/hidrelay/blob/main/docs/telemetry-input.md); Automatic never picks it.",
         )
         self.gts_max_rpm = QSpinBox()
         self.gts_max_rpm.setRange(0, 30000)

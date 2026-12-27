@@ -117,7 +117,7 @@ def parse_args(argv):
     rpm.add_argument("--gts-rpm", choices=("ac", "f1", "forza", "dirt-rally-2", "ea-wrc", "outgauge", "custom"),
                      help="Drive the GTS RPM LEDs from this game's telemetry (Assetto Corsa, F1, Forza, "
                           "DiRT Rally 2.0, EA WRC (experimental), OutGauge) or from your own helper's "
-                          "JSON packets (custom, see docs/telemetry-input.md); overrides automatic detection")
+                          "JSON packets (custom, format: github.com/katachinosekai/hidrelay/blob/main/docs/telemetry-input.md); overrides automatic detection")
     rpm.add_argument("--no-gts-rpm", action="store_true",
                      help="Turn off automatic game detection; RPM lights stay off")
     parser.add_argument("--gts-port", type=int, metavar="PORT",
