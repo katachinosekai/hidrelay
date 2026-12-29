@@ -195,7 +195,7 @@ class MotorDetachTest(unittest.TestCase):
         second = SimulatedHid()
         motor.attach(second)
         motor.pump()
-        self.assertEqual(constant_levels(second), [16000 * 10000 // 32767])
+        self.assertEqual(constant_levels(second), [round(16000 * 10000 / 32767)])
         self.assertEqual(commands(second)[-3:], [0x01, 0x05, 0x0a])
         self.assertIn(bytes((1, 0x40, 30000 >> 8)).ljust(21, b"\0"), second.reports)
         motor.close()
@@ -374,7 +374,7 @@ class RelayHotplugTest(unittest.TestCase):
         self.assertIn((e.EV_KEY, e.BTN_TRIGGER, 0), self.virtual.writes)
         self.assertIn((e.EV_KEY, e.BTN_THUMB, 0), self.virtual.writes)
         self.assertEqual(self.virtual.copied, 2)
-        self.assertEqual(constant_levels(self.second), [16000 * 10000 // 32767])
+        self.assertEqual(constant_levels(self.second), [round(16000 * 10000 / 32767)])
         self.assertEqual(commands(self.second)[-3:], [0x01, 0x05, 0x0a])
         self.assertFalse(self.virtual.closed)
 

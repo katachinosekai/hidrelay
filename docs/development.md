@@ -180,7 +180,8 @@ and the Alpha Ultimate's USB descriptor.
 Spring, friction and inertia use the damper's condition report on their own
 blocks (6, 7 and 9) and share the damper's condition budget, 50 ms pulses
 and watchdog.
-Negative spring, friction and inertia coefficients are sent as zero.
+Negative spring, friction and inertia coefficients are sent as their absolute
+value, as the SimPro driver does, and still pass every cap.
 
 Sine effects and firmware teardown are verified on the Alpha Ultimate
 (native trial mode: sine frequency tracked periods of 500, 200 and 100 ms;

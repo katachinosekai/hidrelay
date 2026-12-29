@@ -342,14 +342,14 @@ class TestMotor(unittest.TestCase):
     def test_native_damper_uses_dkms_unsigned_saturation_without_software_gain(self):
         for right, left, expected_right, expected_left in (
             (0, 65535, 0, 10000),
-            (32767, 32768, 4999, 5000),
+            (32767, 32768, 5000, 5000),
             (65535, 0, 10000, 0),
             (65535, 65535, 10000, 10000),
         ):
             with self.subTest(right=right, left=left):
                 values = (0, 32767, -32768, right, left, 6553)
                 packet = damper_report(values, .2, native=True)
-                params = struct.pack("<3h3H", 0, 10000, -10000, expected_right, expected_left, 999)
+                params = struct.pack("<3h3H", 0, 10000, -10000, expected_right, expected_left, 1000)
                 self.assertEqual(packet, b"\x01\x03\x05\x00" + params + bytes(5))
 
     def test_native_trial_keeps_firmware_gain_at_or_below_twenty_percent(self):

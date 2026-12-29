@@ -68,13 +68,35 @@ def operation_report(block, playing):
     return report(0x0a, block, 0x01 if playing else 0x03, 1 if playing else 0)
 
 
+def round_half_away(value):
+    """Nearest integer, halves away from zero, so both signs round alike."""
+    rounded = int(abs(value) + 0.5)
+    return rounded if value >= 0 else -rounded
+
+
+def gain_byte(gain):
+    """Firmware gain byte for a 0..65535 FF_GAIN value.
+
+    Matches the documented SimPro driver: the DirectInput gain (0..10000,
+    recovered by rounding) divided by 39 and capped at 255, so 5000 gives 0x80.
+    """
+    return min(round_half_away(gain * 10000 / 65535) // 39, 255)
+
+
 def gain_report(gain):
-    return report(0x40, gain >> 8)
+    return report(0x40, gain_byte(gain))
 
 
 def signed_scale(value, gain, limit=LIMIT):
-    value = int(value * (10000 / (32767 if value >= 0 else 32768)) * gain)
+    # Linux FF levels come from DirectInput as v * 0x7fff / 10000 for both signs;
+    # rounding recovers the original value (8191 gives 2500, not 2499).
+    value = round_half_away(value * 10000 / 32767 * gain)
     return max(-limit, min(value, limit))
+
+
+def unsigned_scale(value, gain=1, limit=NATIVE_LIMIT):
+    """A 0..65535 saturation or dead band in the 10,000-unit scale, rounded."""
+    return min(round_half_away(value * 10000 / 65535 * gain), limit)
 
 
 def constant_report(value, gain, limit=LIMIT):
@@ -93,17 +115,17 @@ def condition_units(values, gain, *, native=False):
             signed_scale(center, 1, NATIVE_LIMIT),
             signed_scale(right, 1, NATIVE_LIMIT),
             signed_scale(left, 1, NATIVE_LIMIT),
-            right_sat * NATIVE_LIMIT // 65535,
-            left_sat * NATIVE_LIMIT // 65535,
-            deadband * NATIVE_LIMIT // 65535,
+            unsigned_scale(right_sat),
+            unsigned_scale(left_sat),
+            unsigned_scale(deadband),
         )
     return (
         signed_scale(center, 1, 10000),
         signed_scale(right, gain, LIVE_DAMPER_LIMIT),
         signed_scale(left, gain, LIVE_DAMPER_LIMIT),
-        min(int(right_sat * 10000 / 65535 * gain), LIVE_DAMPER_LIMIT),
-        min(int(left_sat * 10000 / 65535 * gain), LIVE_DAMPER_LIMIT),
-        int(deadband * 10000 / 65535),
+        unsigned_scale(right_sat, gain, LIVE_DAMPER_LIMIT),
+        unsigned_scale(left_sat, gain, LIVE_DAMPER_LIMIT),
+        unsigned_scale(deadband),
     )
 
 
@@ -128,9 +150,11 @@ def sine_units(values, gain, limit):
 
 
 def pack_sine(params):
+    # Linux phase is hundredths of a degree * 0x10000 / 36000, truncated; rounding
+    # up recovers the original hundredths exactly.
     magnitude, offset, phase, period = params
     return report(0x04, SINE_BLOCK, *struct.pack("<HhHI", magnitude, offset,
-                                                 phase * 36000 // 65536, period))
+                                                 -(-phase * 36000 // 65536) % 36000, period))
 
 
 def sine_report(values, gain, limit):
@@ -331,11 +355,11 @@ class Motor:
 
     def send_native_gain(self, gain):
         bounded = min(gain, self.gain_limit)
-        if bounded >> 8 != self.gain_sent:
+        if gain_byte(bounded) != self.gain_sent:
             # A failed report leaves the firmware's gain uncertain.
             self.gain_sent = None
             self.write(gain_report(bounded))
-            self.gain_sent = bounded >> 8
+            self.gain_sent = gain_byte(bounded)
 
     def prepare(self):
         if self.native:
@@ -520,10 +544,11 @@ class Motor:
             d = effect.u.ff_condition_effect[0]
             right, left = d.right_coeff, d.left_coeff
             if effect.type in CONDITION_BLOCKS and min(right, left) < 0:
-                # A negative spring, friction or inertia coefficient pushes the
-                # wheel away from rest. Never relay it.
+                # A negative spring, friction or inertia coefficient would push the
+                # wheel away from rest. Like the SimPro driver, send its magnitude;
+                # every cap still applies. The damper keeps its tested signed form.
                 self.negative_coefficients += 1
-                right, left = max(right, 0), max(left, 0)
+                right, left = min(abs(right), 32767), min(abs(left), 32767)
             values = (d.center, right, left, d.right_saturation, d.left_saturation, d.deadband)
         if previous is None:
             self.effects[effect.id] = Effect(effect.type, values, self.clock())
@@ -575,7 +600,7 @@ class Motor:
         if check_active is not None:
             check_active()
         playing = tuple(self.playing.items())
-        if self.native and min(self.native_gain, self.gain_limit) >> 8 != self.gain_sent:
+        if self.native and gain_byte(min(self.native_gain, self.gain_limit)) != self.gain_sent:
             # Stop expired effects before a gain change can amplify their last pulse.
             for kind, effect_id in playing:
                 self._stop_if_stale(kind, effect_id, self.effects[effect_id], self.clock())

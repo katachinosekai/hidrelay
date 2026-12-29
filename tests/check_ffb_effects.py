@@ -67,6 +67,14 @@ def simagic_ff_condition(block, center, right, left, right_sat, left_sat, deadba
     return (bytes((1, 0x03, block, 0)) + payload).ljust(21, b"\0")
 
 
+def assert_within_one_unit(case, packet, reference):
+    """HIDRelay rounds to the nearest unit where simagic-ff truncates."""
+    case.assertEqual(packet[:4], reference[:4])
+    ours, theirs = struct.unpack_from("<6h", packet, 4), struct.unpack_from("<6h", reference, 4)
+    for value, expected in zip(ours, theirs):
+        case.assertLessEqual(abs(value - expected), 1, (ours, theirs))
+
+
 class Harness(unittest.TestCase):
     def setUp(self):
         self.hid = SimulatedHid()
@@ -91,9 +99,9 @@ class ConditionEffects(Harness):
             (e.FF_SPRING, dict(right=16384, left=16384),
              "01 03 06 00 0000 8813 8813 1027 1027 0000"),
             (e.FF_FRICTION, dict(center=-8192, right=32767, left=3277, deadband=655),
-             "01 03 07 00 3cf6 1027 e803 1027 1027 6300"),
+             "01 03 07 00 3cf6 1027 e803 1027 1027 6400"),
             (e.FF_INERTIA, dict(right=6553, left=6553),
-             "01 03 09 00 0000 cf07 cf07 1027 1027 0000"),
+             "01 03 09 00 0000 d007 d007 1027 1027 0000"),
         )
         for kind, fields, expected in vectors:
             with self.subTest(effect=e.FF[kind]):
@@ -106,7 +114,7 @@ class ConditionEffects(Harness):
                 self.assertEqual(self.hid.reports[0],
                                  hexbytes(f"01 01 {block:02x} 01 {PULSE_MS:02x} 00 00 00 00 00 ff ff 04 3f"))
                 self.assertEqual(self.hid.reports[1], hexbytes(expected))
-                self.assertEqual(self.hid.reports[1], simagic_ff_condition(
+                assert_within_one_unit(self, self.hid.reports[1], simagic_ff_condition(
                     block, *(fields.get(name, default) for name, default in (
                         ("center", 0), ("right", 0), ("left", 0), ("right_sat", 0xffff),
                         ("left_sat", 0xffff), ("deadband", 0)))))
@@ -120,15 +128,15 @@ class ConditionEffects(Harness):
             right, left = rng.randint(0, 32767), rng.randint(0, 32767)
             deadband = rng.randint(0, 0xffff)
             values = (center, right, left, 0xffff, 0xffff, deadband)
-            self.assertEqual(condition_report(block, values, 1, native=True),
-                             simagic_ff_condition(block, *values[:3], 0xffff, 0xffff, deadband))
+            assert_within_one_unit(self, condition_report(block, values, 1, native=True),
+                                   simagic_ff_condition(block, *values[:3], 0xffff, 0xffff, deadband))
 
     def test_partial_saturation_keeps_hidrelay_unsigned_encoding(self):
         # simagic-ff maps saturation 0..0xffff onto -10000..10000, so half
         # saturation becomes -1. HIDRelay keeps its tested damper encoding and
         # the vendor model's unsigned 0..10000 range.
         packet = condition_report(0x06, (0, 0, 0, 32767, 0, 0), 1, native=True)
-        self.assertEqual(packet[10:14], struct.pack("<2H", 4999, 0))
+        self.assertEqual(packet[10:14], struct.pack("<2H", 5000, 0))
         self.assertEqual(simagic_ff_condition(0x06, 0, 0, 0, 32767, 0, 0)[10:14],
                          struct.pack("<2h", -1, -10000))
 
@@ -139,10 +147,10 @@ class ConditionEffects(Harness):
         motor.play(4, 1)
         motor.pump()
         self.assertEqual(self.hid.reports[1], hexbytes(
-            "01 03 06 00 e803 3c00 3c00 3c00 3c00 e703"))
+            "01 03 06 00 e803 3c00 3c00 3c00 3c00 e803"))
         self.assertEqual(LIVE_DAMPER_LIMIT, 0x3c)
 
-    def test_negative_coefficients_are_never_relayed(self):
+    def test_negative_coefficients_are_relayed_as_absolute_values(self):
         motor = self.motor(native=True)
         motor.upload(condition(e.FF_SPRING, 0, right=-32768, left=-100))
         motor.upload(condition(e.FF_FRICTION, 1, right=500, left=-1))
@@ -150,7 +158,8 @@ class ConditionEffects(Harness):
         motor.play(1, 1)
         motor.pump()
         params = [struct.unpack_from("<2h", p, 6) for p in self.hid.reports if p[1] == 0x03]
-        self.assertEqual(params, [(0, 0), (152, 0)])
+        # Like the SimPro driver: |coeff|. The shared budget then scales both blocks.
+        self.assertEqual(params, [(5000, 15), (76, 0)])
         self.assertEqual(motor.negative_coefficients, 2)
 
     def test_damper_still_relays_negative_coefficients_unchanged(self):
@@ -220,14 +229,14 @@ class SineEffects(Harness):
         motor.upload(periodic(1, 393, offset=-32768, period=40))
         motor.pump()
         magnitude, offset = struct.unpack_from("<Hh", self.hid.reports[-1], 3)
-        self.assertEqual((magnitude, offset), (119, -(LIVE_STEERING_LIMIT - 119)))
+        self.assertEqual((magnitude, offset), (120, -(LIVE_STEERING_LIMIT - 120)))
 
         native = self.motor(SimulatedHid(), native=True, sine=True)
         native.upload(periodic(1, 24575, offset=-32768))
         native.play(1, 1)
         native.pump()
         magnitude, offset = struct.unpack_from("<Hh", native.output.reports[1], 3)
-        self.assertEqual((magnitude, offset), (7499, -(NATIVE_LIMIT - 7499)))
+        self.assertEqual((magnitude, offset), (7500, -(NATIVE_LIMIT - 7500)))
 
     def test_sine_period_floor_and_unsupported_waveforms(self):
         motor = self.motor(native=True, sine=True)
