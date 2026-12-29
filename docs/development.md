@@ -206,7 +206,7 @@ Set `HIDRELAY_RELEASE_VERSION` to a three-part version and
 `HIDRELAY_GITHUB_REPO` to the GitHub `OWNER/REPO` that owns the release.
 The older `SIMAGIC_RELEASE_VERSION` and `SIMAGIC_GITHUB_REPO` names are still
 read when the new ones are unset.
-The local build defaults to `0.3.2` with update checks unavailable until a
+The local build defaults to `0.3.3` with update checks unavailable until a
 release repository is configured. Build and archive the output directory's
 contents at the archive root:
 
